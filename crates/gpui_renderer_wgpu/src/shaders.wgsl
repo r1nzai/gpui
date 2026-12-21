@@ -603,7 +603,19 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     let quad = load_quad(input.quad_id);
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
-    let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
+    // As in CSS, a background is laid out on the padding box and repeats under the border.
+    var area = quad.bounds;
+    area.origin += vec2<f32>(quad.border_widths.left, quad.border_widths.top);
+    area.size -= vec2<f32>(quad.border_widths.left + quad.border_widths.right,
+                           quad.border_widths.top + quad.border_widths.bottom);
+    var background_position = input.position.xy;
+    if (area.size.x > 0.0 && area.size.y > 0.0) {
+        let offset = background_position - area.origin;
+        background_position = area.origin + offset - area.size * floor(offset / area.size);
+    } else {
+        area = quad.bounds;
+    }
+    let background = background_color(prepared, quad.background, area, background_position);
     let unrounded = !has_rounded_corners(quad.corner_radii);
 
     let size = quad.bounds.size;
@@ -1525,10 +1537,17 @@ struct Backdrop {
 }
 
 // One pass of a backdrop's blur: a gaussian along `direction`, or a plain copy when sigma is 0.
+// Like CSS's backdrop-filter, the blur only sees the backdrop's own bounds, mirrored at the edges.
 struct BlurPass {
     direction: vec2<f32>,
     sigma: f32,
     pad: u32,
+    bounds_min: vec2<f32>,
+    bounds_max: vec2<f32>,
+}
+
+fn mirror_into(uv: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>) -> vec2<f32> {
+    return hi - abs(hi - (lo + abs(uv - lo)));
 }
 
 struct BackdropVarying {
@@ -1601,13 +1620,16 @@ fn fs_blur(input: BlurVarying) -> @location(0) vec4<f32> {
     let reach = min(ceil(blur.sigma * 3.0), 48.0);
     let spread = 2.0 * blur.sigma * blur.sigma;
 
-    var total = textureSampleLevel(t_sprite, s_sprite, input.uv, 0.0);
+    let uv = mirror_into(input.uv, blur.bounds_min, blur.bounds_max);
+    var total = textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
     var weight = 1.0;
     var offset = 1.0;
     while (offset <= reach) {
         let tap = exp(-offset * offset / spread);
-        total += tap * textureSampleLevel(t_sprite, s_sprite, input.uv + step * offset, 0.0);
-        total += tap * textureSampleLevel(t_sprite, s_sprite, input.uv - step * offset, 0.0);
+        total += tap * textureSampleLevel(t_sprite, s_sprite,
+            mirror_into(uv + step * offset, blur.bounds_min, blur.bounds_max), 0.0);
+        total += tap * textureSampleLevel(t_sprite, s_sprite,
+            mirror_into(uv - step * offset, blur.bounds_min, blur.bounds_max), 0.0);
         weight += tap * 2.0;
         offset += 1.0;
     }

@@ -300,6 +300,12 @@ fn load_backdrop(instance_id: u32) -> Backdrop {
 }
 
 fn load_blur_pass(instance_id: u32) -> BlurPass {
-    var cursor = instance_cursor(instance_id * 4u);
-    return BlurPass(read_vec2_f32(&cursor), read_f32(&cursor), read_word(&cursor));
+    var cursor = instance_cursor(instance_id * 8u);
+    return BlurPass(
+        read_vec2_f32(&cursor),
+        read_f32(&cursor),
+        read_word(&cursor),
+        read_vec2_f32(&cursor),
+        read_vec2_f32(&cursor),
+    );
 }

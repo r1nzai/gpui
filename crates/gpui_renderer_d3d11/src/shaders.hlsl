@@ -560,8 +560,20 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     }
 
     Quad quad = quads[input.quad_id];
+    // As in CSS, a background is laid out on the padding box and repeats under the border.
+    Bounds area = quad.bounds;
+    area.origin += float2(quad.border_widths.left, quad.border_widths.top);
+    area.size -= float2(quad.border_widths.left + quad.border_widths.right,
+                        quad.border_widths.top + quad.border_widths.bottom);
+    float2 background_position = input.position.xy;
+    if (area.size.x > 0.0 && area.size.y > 0.0) {
+        float2 offset = background_position - area.origin;
+        background_position = area.origin + offset - area.size * floor(offset / area.size);
+    } else {
+        area = quad.bounds;
+    }
     float4 background =
-        background_color(input.background, quad.background, quad.bounds, input.position.xy);
+        background_color(input.background, quad.background, area, background_position);
     bool unrounded = !has_rounded_corners(quad.corner_radii);
 
     float2 size = quad.bounds.size;
@@ -1422,4 +1434,114 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
+}
+
+/*
+**
+**              Backdrops
+**
+*/
+
+struct Backdrop {
+    uint order;
+    float blur;
+    float saturation;
+    float opacity;
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+};
+
+struct BackdropFragmentInput {
+    float4 position: SV_Position;
+    nointerpolation uint backdrop_id: TEXCOORD0;
+};
+
+StructuredBuffer<Backdrop> backdrops: register(t1);
+
+BackdropFragmentInput backdrop_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    uint backdrop_id = batch_start_index + instance_id;
+    Backdrop backdrop = backdrops[backdrop_id];
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    ClippedVertex vertex = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
+
+    BackdropFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.backdrop_id = backdrop_id;
+    return output;
+}
+
+// CSS's saturate(): https://drafts.fxtf.org/filter-effects/#saturateEquivalent
+float3 saturate_color(float3 rgb, float s) {
+    float3x3 m = float3x3(
+        0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s,
+        0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s,
+        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s
+    );
+    return mul(m, rgb);
+}
+
+float4 backdrop_fragment(BackdropFragmentInput input): SV_Target {
+    Backdrop backdrop = backdrops[input.backdrop_id];
+    float2 position = input.position.xy;
+    float4 sampled = t_sprite.SampleLevel(s_sprite, position / global_viewport_size, 0.0);
+    sampled.rgb = saturate(saturate_color(sampled.rgb, backdrop.saturation));
+    float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii);
+    float coverage = saturate(0.5 - distance) * backdrop.opacity;
+    return float4(sampled.rgb, sampled.a * coverage);
+}
+
+// One pass of a backdrop's blur: a gaussian along `direction`, or a plain copy when sigma is 0.
+// Like CSS's backdrop-filter, the blur only sees the backdrop's own bounds, mirrored at the edges.
+struct BlurPass {
+    float2 direction;
+    float sigma;
+    uint pad;
+    float2 bounds_min;
+    float2 bounds_max;
+};
+
+float2 mirror_into(float2 uv, float2 lo, float2 hi) {
+    uv = lo + abs(uv - lo);
+    return hi - abs(hi - uv);
+}
+
+struct BlurFragmentInput {
+    float4 position: SV_Position;
+    float2 uv: TEXCOORD0;
+    nointerpolation uint pass_id: TEXCOORD1;
+};
+
+StructuredBuffer<BlurPass> blur_passes: register(t1);
+
+BlurFragmentInput blur_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    BlurFragmentInput output;
+    output.position = float4(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0);
+    output.uv = unit_vertex;
+    output.pass_id = batch_start_index + instance_id;
+    return output;
+}
+
+float4 blur_fragment(BlurFragmentInput input): SV_Target {
+    BlurPass blur = blur_passes[input.pass_id];
+    if (blur.sigma <= 0.0) {
+        return t_sprite.SampleLevel(s_sprite, input.uv, 0.0);
+    }
+    float width, height;
+    t_sprite.GetDimensions(width, height);
+    float2 step = blur.direction / float2(width, height);
+    float reach = min(ceil(blur.sigma * 3.0), 48.0);
+    float spread = 2.0 * blur.sigma * blur.sigma;
+
+    float2 uv = mirror_into(input.uv, blur.bounds_min, blur.bounds_max);
+    float4 total = t_sprite.SampleLevel(s_sprite, uv, 0.0);
+    float weight = 1.0;
+    for (float offset = 1.0; offset <= reach; offset += 1.0) {
+        float tap = exp(-offset * offset / spread);
+        total += tap * t_sprite.SampleLevel(s_sprite, mirror_into(uv + step * offset, blur.bounds_min, blur.bounds_max), 0.0);
+        total += tap * t_sprite.SampleLevel(s_sprite, mirror_into(uv - step * offset, blur.bounds_min, blur.bounds_max), 0.0);
+        weight += tap * 2.0;
+    }
+    return total / weight;
 }

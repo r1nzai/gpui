@@ -78,20 +78,23 @@ struct DepthTexture {
     transient: bool,
 }
 
-/// One pass of a backdrop blur; `sigma` 0 copies the source instead.
+/// One pass of a backdrop blur; `sigma` 0 copies the source instead. The blur reads only
+/// within `bounds_min..bounds_max` (in texture coordinates), mirrored at the edges.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BlurPass {
     direction: [f32; 2],
     sigma: f32,
     pad: u32,
+    bounds_min: [f32; 2],
+    bounds_max: [f32; 2],
 }
 
 /// Backdrops are blurred at a quarter of the frame's resolution.
 const BACKDROP_SCALE: f32 = 4.;
 
-/// Blur passes written per backdrop batch: a copy (used for each downsample), across, down.
-const BLUR_PASSES_PER_BATCH: u32 = 3;
+/// Blur passes written per backdrop: a copy (used for each downsample), across, down.
+const BLUR_PASSES_PER_BACKDROP: u32 = 3;
 
 /// A frame with backdrops is drawn offscreen, so what has been drawn can be blurred into them.
 struct BackdropTargets {
@@ -1520,33 +1523,31 @@ impl WgpuRendererCore {
             for batch in scene.batches() {
                 match batch {
                     PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
-                    PrimitiveBatch::Backdrops(range) => {
-                        segment_ends.push(quad_cursor);
-                        let sigma = scene.backdrops[range]
-                            .iter()
-                            .fold(0f32, |widest, backdrop| widest.max(backdrop.blur))
-                            / BACKDROP_SCALE;
-                        blur_passes.extend([
-                            BlurPass {
-                                direction: [0., 0.],
-                                sigma: 0.,
-                                pad: 0,
-                            },
-                            BlurPass {
-                                direction: [1., 0.],
-                                sigma,
-                                pad: 0,
-                            },
-                            BlurPass {
-                                direction: [0., 1.],
-                                sigma,
-                                pad: 0,
-                            },
-                        ]);
-                    }
+                    PrimitiveBatch::Backdrops(_) => segment_ends.push(quad_cursor),
                     _ => {}
                 }
             }
+            let frame = [size.width.0 as f32, size.height.0 as f32];
+            blur_passes.extend(scene.backdrops.iter().flat_map(|backdrop| {
+                let bounds_min = [
+                    backdrop.bounds.origin.x.0 / frame[0],
+                    backdrop.bounds.origin.y.0 / frame[1],
+                ];
+                let bounds_max = [
+                    (backdrop.bounds.origin.x.0 + backdrop.bounds.size.width.0) / frame[0],
+                    (backdrop.bounds.origin.y.0 + backdrop.bounds.size.height.0) / frame[1],
+                ];
+                let sigma = backdrop.blur / BACKDROP_SCALE;
+                [([0., 0.], 0.), ([1., 0.], sigma), ([0., 1.], sigma)].map(|(direction, sigma)| {
+                    BlurPass {
+                        direction,
+                        sigma,
+                        pad: 0,
+                        bounds_min,
+                        bounds_max,
+                    }
+                })
+            }));
         }
         segment_ends.push(scene.quads.len() as u32);
         let backdrop_views = if blur_passes.is_empty() {
@@ -1626,29 +1627,48 @@ impl WgpuRendererCore {
                     let depth = quad_depth(quad_cursor, depth_scale);
                     (depth, depth)
                 };
-                if let PrimitiveBatch::Backdrops(_) = &batch
+                if let PrimitiveBatch::Backdrops(range) = &batch
                     && let (Some(views), Some(blur_passes)) = (&backdrop_views, &blur_passes)
                 {
-                    if let Some(queries) = queries.as_deref_mut() {
-                        queries.pass_ending(&mut pass);
+                    // Each backdrop blurs the frame as it stands, earlier backdrops included.
+                    for backdrop in range.clone() {
+                        if let Some(queries) = queries.as_deref_mut() {
+                            queries.pass_ending(&mut pass);
+                        }
+                        drop(pass);
+                        self.blur_frame(
+                            &mut encoder,
+                            views,
+                            blur_passes,
+                            backdrop as u32 * BLUR_PASSES_PER_BACKDROP,
+                        );
+                        pass = self.begin_main_pass(
+                            &mut encoder,
+                            target_view,
+                            depth_view,
+                            None,
+                            depth_store,
+                            &mut queries,
+                        );
+                        pass.set_viewport(
+                            0.0,
+                            0.0,
+                            viewport_width,
+                            viewport_height,
+                            minimum_depth,
+                            maximum_depth,
+                        );
+                        self.draw_backdrops(
+                            &instance_bindings.backdrops,
+                            &views.quarter,
+                            instance_range(backdrop..backdrop + 1),
+                            &mut pass,
+                        );
                     }
-                    drop(pass);
-                    self.blur_frame(
-                        &mut encoder,
-                        views,
-                        blur_passes,
-                        segment as u32 * BLUR_PASSES_PER_BATCH,
-                    );
-                    pass = self.begin_main_pass(
-                        &mut encoder,
-                        target_view,
-                        depth_view,
-                        None,
-                        depth_store,
-                        &mut queries,
-                    );
+                    pass.set_viewport(0.0, 0.0, viewport_width, viewport_height, 0.0, 1.0);
                     draw_opaque_quads(segment_ends[segment]..segment_ends[segment + 1], &mut pass);
                     segment += 1;
+                    continue;
                 }
                 pass.set_viewport(
                     0.0,
@@ -1660,16 +1680,8 @@ impl WgpuRendererCore {
                 );
 
                 match batch {
-                    PrimitiveBatch::Backdrops(range) => {
-                        if let Some(views) = &backdrop_views {
-                            self.draw_backdrops(
-                                &instance_bindings.backdrops,
-                                &views.quarter,
-                                instance_range(range),
-                                &mut pass,
-                            );
-                        }
-                    }
+                    // Drawn above, each after its own blur.
+                    PrimitiveBatch::Backdrops(_) => {}
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
                         self.draw_instances(

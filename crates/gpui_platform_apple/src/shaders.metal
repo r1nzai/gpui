@@ -114,8 +114,23 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   }
 
   Quad quad = quads[input.quad_id];
+  // As in CSS, a background is laid out on the padding box and repeats under the border.
+  Bounds_ScaledPixels area = quad.bounds;
+  area.origin.x += quad.border_widths.left;
+  area.origin.y += quad.border_widths.top;
+  area.size.width -= quad.border_widths.left + quad.border_widths.right;
+  area.size.height -= quad.border_widths.top + quad.border_widths.bottom;
+  float2 background_position = input.position.xy;
+  if (area.size.width > 0.0 && area.size.height > 0.0) {
+    float2 area_origin = float2(area.origin.x, area.origin.y);
+    float2 area_size = float2(area.size.width, area.size.height);
+    float2 offset = background_position - area_origin;
+    background_position = area_origin + offset - area_size * floor(offset / area_size);
+  } else {
+    area = quad.bounds;
+  }
   float4 background = background_color(input.background, quad.background,
-                                       quad.bounds, input.position.xy);
+                                       area, background_position);
   bool unrounded = !has_rounded_corners(quad.corner_radii);
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);

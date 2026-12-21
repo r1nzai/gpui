@@ -5425,6 +5425,7 @@ impl Window {
 
     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
     /// be called after the element's background so the shadow layers on top of the fill.
+    /// `bounds` and `corner_radii` are the padding box, inside any border, as in CSS.
     /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
     pub fn paint_inset_shadows(
         &mut self,

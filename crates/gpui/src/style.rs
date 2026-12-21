@@ -719,6 +719,8 @@ impl Style {
             .to_pixels(rem_size)
             .clamp_radii_for_quad_size(bounds.size);
 
+        let border_widths = self.border_widths.to_pixels(rem_size);
+
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
         if let Some(blur) = self.backdrop_blur {
@@ -743,22 +745,51 @@ impl Style {
                 None => Hsla::default(),
             };
             border_color.a = 0.;
+            // Invisible borders place a gradient or pattern on the padding box, as in CSS.
+            let background_borders = match background_color {
+                Some(color) if color.tag != BackgroundTag::Solid => border_widths,
+                _ => Edges::default(),
+            };
             window.paint_quad(quad(
                 bounds,
                 corner_radii,
                 background_color.unwrap_or_default(),
-                Edges::default(),
+                background_borders,
                 border_color,
                 self.border_style,
             ));
         }
 
-        window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
+        // As in CSS, inset shadows fall inside the border, on the padding box.
+        let padding_box = Bounds::from_corners(
+            bounds.origin + point(border_widths.left, border_widths.top),
+            bounds.bottom_right() - point(border_widths.right, border_widths.bottom),
+        );
+        let inner_radius =
+            |radius: Pixels, a: Pixels, b: Pixels| (radius - a.max(b)).max(Pixels::ZERO);
+        let padding_radii = Corners {
+            top_left: inner_radius(corner_radii.top_left, border_widths.top, border_widths.left),
+            top_right: inner_radius(
+                corner_radii.top_right,
+                border_widths.top,
+                border_widths.right,
+            ),
+            bottom_right: inner_radius(
+                corner_radii.bottom_right,
+                border_widths.bottom,
+                border_widths.right,
+            ),
+            bottom_left: inner_radius(
+                corner_radii.bottom_left,
+                border_widths.bottom,
+                border_widths.left,
+            ),
+        };
+        window.paint_inset_shadows(padding_box, padding_radii, &self.box_shadow);
 
         continuation(window, cx);
 
         if self.is_border_visible() {
-            let border_widths = self.border_widths.to_pixels(rem_size);
             let mut background = self.border_color.unwrap_or_default();
             background.a = 0.;
             window.paint_quad(quad(
