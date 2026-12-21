@@ -960,6 +960,8 @@ enum PlatformOwnedDragState {
     RestoredInSourceWindow,
 }
 
+type UnhandledKeyHandler = Rc<dyn Fn(&crate::KeyDownEvent, &mut Window, &mut App) -> bool>;
+
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
@@ -1058,7 +1060,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
-    pub(crate) tab_moves_focus: bool,
+    pub(crate) unhandled_key: Option<UnhandledKeyHandler>,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1178,7 +1180,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
-                tab_moves_focus: false,
+                unhandled_key: None,
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,
@@ -1515,10 +1517,14 @@ impl App {
         self.platform.is_cursor_visible()
     }
 
-    /// Makes Tab and Shift+Tab move the focus to the next and previous tab stop when nothing
-    /// handles the key, as a browser does.
-    pub fn set_tab_moves_focus(&mut self, moves: bool) {
-        self.tab_moves_focus = moves;
+    /// Sets what a key does when nothing in the window handles it, as a browser has defaults of
+    /// its own (Tab moves the focus, Escape closes a popup). It says whether it acted: the key
+    /// types nothing then.
+    pub fn on_unhandled_key(
+        &mut self,
+        handler: impl Fn(&crate::KeyDownEvent, &mut Window, &mut App) -> bool + 'static,
+    ) {
+        self.unhandled_key = Some(Rc::new(handler));
     }
 
     /// Returns whether non-essential animations (e.g. loading spinners) should

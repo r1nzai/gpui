@@ -5,11 +5,11 @@ use std::{
 };
 
 use crate::{
-    AbsoluteLength, App, Background, BackgroundClip, BackgroundTag, BorderStyle, Bounds,
-    ContentMask, Corners, CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges,
-    EdgesRefinement, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla,
-    LayerEffects, Length, LetterSpacing, Pixels, Point, PointRefinement, Rgba, SharedString, Size,
-    SizeRefinement, Styled, TextRun, Window, black, phi, point, px, quad, rems, size,
+    AbsoluteLength, App, BackdropStyle, Background, BackgroundClip, BackgroundTag, BorderStyle,
+    Bounds, ContentMask, Corners, CornersRefinement, CursorStyle, DefiniteLength, DevicePixels,
+    Edges, EdgesRefinement, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation,
+    Hsla, LayerEffects, Length, LetterSpacing, Pixels, Point, PointRefinement, Rgba, SharedString,
+    Size, SizeRefinement, Styled, TextRun, Window, black, phi, point, px, quad, rems, size,
     transparent_black,
 };
 use gpui_util::collections::FxHashSet;
@@ -518,8 +518,10 @@ pub struct TextShadow {
 pub struct LayerStyle {
     /// How much of the group shows.
     pub opacity: f32,
-    /// Scales the group about its center.
-    pub scale: f32,
+    /// Scales the group about its origin.
+    pub scale: Point<f32>,
+    /// The point the group scales about, as fractions of its box: its center unless set.
+    pub origin: Point<f32>,
     /// Moves the group.
     pub translate: Point<Pixels>,
     /// A gradient laid out on the element, whose alpha masks the group.
@@ -530,7 +532,8 @@ impl Default for LayerStyle {
     fn default() -> Self {
         Self {
             opacity: 1.,
-            scale: 1.,
+            scale: point(1., 1.),
+            origin: point(0.5, 0.5),
             translate: Point::default(),
             mask: None,
         }
@@ -749,7 +752,8 @@ impl Style {
             );
             out.layer = Some(LayerStyle {
                 opacity: lerp(a.opacity, b.opacity),
-                scale: lerp(a.scale, b.scale),
+                scale: point(lerp(a.scale.x, b.scale.x), lerp(a.scale.y, b.scale.y)),
+                origin: b.origin,
                 translate: point(
                     px(lerp(a.translate.x.0, b.translate.x.0)),
                     px(lerp(a.translate.y.0, b.translate.y.0)),
@@ -841,25 +845,45 @@ impl Style {
             .as_ref()
             .filter(|layer| **layer != LayerStyle::default())
         else {
-            self.paint_box(bounds, window, cx, continuation);
+            self.paint_box(bounds, false, window, cx, continuation);
             return;
         };
+        let origin = bounds.origin
+            + point(
+                bounds.size.width * layer.origin.x,
+                bounds.size.height * layer.origin.y,
+            );
         let effects = LayerEffects {
             opacity: layer.opacity,
-            scale: layer.scale,
-            origin: bounds.center(),
+            scale: size(layer.scale.x, layer.scale.y),
+            origin,
             translate: layer.translate,
             mask_gradient: layer.mask.map(|mask| (mask, bounds)),
             shadow: None,
+            backdrop: self.backdrop(bounds, window),
         };
         window.paint_effects(effects, |window| {
-            self.paint_box(bounds, window, cx, continuation)
+            self.paint_box(bounds, true, window, cx, continuation)
         });
+    }
+
+    /// What `backdrop_blur` blurs behind an element with these bounds.
+    fn backdrop(&self, bounds: Bounds<Pixels>, window: &Window) -> Option<BackdropStyle> {
+        Some(BackdropStyle {
+            bounds,
+            corner_radii: self
+                .corner_radii
+                .to_pixels(window.rem_size())
+                .clamp_radii_for_quad_size(bounds.size),
+            blur: self.backdrop_blur?,
+            saturation: self.backdrop_saturation.unwrap_or(1.),
+        })
     }
 
     fn paint_box(
         &self,
         bounds: Bounds<Pixels>,
+        backdrop_painted: bool,
         window: &mut Window,
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
@@ -884,9 +908,13 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
-        if let Some(blur) = self.backdrop_blur {
-            let saturation = self.backdrop_saturation.unwrap_or(1.);
-            window.paint_backdrop(bounds, corner_radii, blur, saturation);
+        if !backdrop_painted && let Some(backdrop) = self.backdrop(bounds, window) {
+            window.paint_backdrop(
+                backdrop.bounds,
+                backdrop.corner_radii,
+                backdrop.blur,
+                backdrop.saturation,
+            );
         }
 
         let background_color = self.background.as_ref().and_then(Fill::color);
@@ -1000,6 +1028,10 @@ impl Style {
                     },
                     |window| window.paint_text_clip(|window| continuation(window, cx)),
                 );
+            }
+            // A browser draws text on blurred glass in a layer of its own.
+            _ if self.backdrop_blur.is_some() => {
+                window.with_grayscale_text(|window| continuation(window, cx))
             }
             _ => continuation(window, cx),
         }

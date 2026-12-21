@@ -1545,6 +1545,7 @@ pub struct Window {
     /// Painting the text of an element with `background-clip: text`: only the text's shape
     /// counts, so it is drawn as Blink draws it there, opaque black and without shadows.
     pub(crate) painting_text_clip: bool,
+    painting_grayscale_text: bool,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2755,6 +2756,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             unsnapped_bounds: Bounds::default(),
             painting_text_clip: false,
+            painting_grayscale_text: false,
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -5375,7 +5377,8 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        for shadow in shadows {
+        // The first is on top, as in CSS.
+        for shadow in shadows.iter().rev() {
             if shadow.inset {
                 continue;
             }
@@ -5409,6 +5412,17 @@ impl Window {
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_effects(&mut self, effects: LayerEffects, content: impl FnOnce(&mut Self)) {
         self.paint_effects_impl(effects, content, None::<fn(&mut Self)>);
+    }
+
+    /// Paints `content` with its text's edges in grayscale, as browsers draw text over a blurred
+    /// backdrop.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_grayscale_text<R>(&mut self, content: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.painting_grayscale_text, true);
+        let result = content(self);
+        self.painting_grayscale_text = outer;
+        result
     }
 
     /// Paints the text of an element with `background-clip: text`, which only its shape shows.
@@ -5445,21 +5459,27 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
         let scale_factor = self.scale_factor();
+        // Inside the layer there's nothing behind it to blur.
+        if let Some(backdrop) = effects.backdrop {
+            let landed = effects.transform(backdrop.bounds);
+            self.with_element_opacity(Some(effects.opacity), |window| {
+                window.paint_backdrop(
+                    landed,
+                    backdrop.corner_radii,
+                    backdrop.blur,
+                    backdrop.saturation,
+                )
+            });
+        }
         let origin = effects.origin.scale(scale_factor);
         let transformation = TransformationMatrix::unit()
             .translate(origin + effects.translate.scale(scale_factor))
-            .scale(size(effects.scale, effects.scale))
+            .scale(effects.scale)
             .translate(-origin);
         let outer_mask = self.content_mask();
         // What could show once transformed: the outer clip, mapped back into the content.
         let inner_mask = ContentMask {
-            bounds: Bounds::from_corners(
-                (outer_mask.bounds.origin - effects.origin - effects.translate) / effects.scale
-                    + effects.origin,
-                (outer_mask.bounds.bottom_right() - effects.origin - effects.translate)
-                    / effects.scale
-                    + effects.origin,
-            ),
+            bounds: effects.untransform(outer_mask.bounds),
         };
         let layer = PaintLayer {
             order: 0,
@@ -5537,7 +5557,8 @@ impl Window {
         let opacity = self.element_opacity();
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
-        for shadow in shadows {
+        // The first is on top, as in CSS.
+        for shadow in shadows.iter().rev() {
             if !shadow.inset {
                 continue;
             }
@@ -5887,7 +5908,7 @@ impl Window {
 
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
         // As in browsers, text drawn offscreen has no opaque color under it to blend with.
-        if self.next_frame.scene.in_layer() {
+        if self.next_frame.scene.in_layer() || self.painting_grayscale_text {
             return false;
         }
 
@@ -7446,21 +7467,13 @@ impl Window {
             self.dispatch_keystroke_observers(keystroke, input_preference, None, context_stack, cx);
         }
 
-        if cx.tab_moves_focus
-            && let Some(event) = event.downcast_ref::<KeyDownEvent>()
-            && event.keystroke.key == "tab"
+        if let Some(event) = event.downcast_ref::<KeyDownEvent>()
             && !self.default_prevented()
+            && let Some(handler) = cx.unhandled_key.clone()
+            && handler(event, self, cx)
         {
-            let keys = event.keystroke.modifiers;
-            if !(keys.control || keys.alt || keys.platform || keys.function) {
-                if keys.shift {
-                    self.focus_prev(cx);
-                } else {
-                    self.focus_next(cx);
-                }
-                // It has acted: it doesn't type a tab too.
-                cx.propagate_event = false;
-            }
+            // It has acted: it doesn't type anything too.
+            cx.propagate_event = false;
         }
     }
 
@@ -9071,7 +9084,7 @@ pub struct LayerEffects {
     /// How much of the composited layer shows, as CSS's `opacity`.
     pub opacity: f32,
     /// Scales the layer about `origin`, as CSS's `scale`.
-    pub scale: f32,
+    pub scale: Size<f32>,
     /// The point the layer scales about, as CSS's `transform-origin`.
     pub origin: Point<Pixels>,
     /// Moves the layer, as CSS's `translate`.
@@ -9080,18 +9093,58 @@ pub struct LayerEffects {
     pub mask_gradient: Option<(Background, Bounds<Pixels>)>,
     /// A blurred copy of the layer's alpha drawn under it, as CSS's `text-shadow`.
     pub shadow: Option<LayerShadowStyle>,
+    /// What's behind the layer, blurred under it where it lands and fading with it, as CSS's
+    /// `backdrop-filter` on an element with a transform or `opacity`.
+    pub backdrop: Option<BackdropStyle>,
+}
+
+/// A box blurring what's behind it, as CSS's `backdrop-filter: blur() saturate()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropStyle {
+    /// The box, before its layer's transformation.
+    pub bounds: Bounds<Pixels>,
+    /// Its corners.
+    pub corner_radii: Corners<Pixels>,
+    /// The blur's standard deviation.
+    pub blur: Pixels,
+    /// How saturated the blurred backdrop is: 1 leaves it as it is.
+    pub saturation: f32,
 }
 
 impl Default for LayerEffects {
     fn default() -> Self {
         Self {
             opacity: 1.,
-            scale: 1.,
+            scale: size(1., 1.),
             origin: Point::default(),
             translate: Point::default(),
             mask_gradient: None,
             shadow: None,
+            backdrop: None,
         }
+    }
+}
+
+impl LayerEffects {
+    /// Where `bounds` in the layer lands on screen.
+    fn transform(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let land = |p: Point<Pixels>| {
+            point(
+                (p.x - self.origin.x) * self.scale.width,
+                (p.y - self.origin.y) * self.scale.height,
+            ) + self.origin
+                + self.translate
+        };
+        Bounds::from_corners(land(bounds.origin), land(bounds.bottom_right()))
+    }
+
+    /// The bounds in the layer that land on `bounds` on screen.
+    fn untransform(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let back = |p: Point<Pixels>| {
+            let p = p - self.origin - self.translate;
+            point(p.x / self.scale.width, p.y / self.scale.height) + self.origin
+        };
+        Bounds::from_corners(back(bounds.origin), back(bounds.bottom_right()))
     }
 }
 

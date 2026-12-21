@@ -786,11 +786,26 @@ pub trait Styled: Sized {
     }
 
     /// Scales this element and its children about its center, as CSS's `scale`.
-    fn layer_scale(mut self, scale: f32) -> Self {
+    fn layer_scale(self, scale: f32) -> Self {
+        self.layer_scale_xy(scale, scale)
+    }
+
+    /// Scales this element and its children by a different amount each way.
+    fn layer_scale_xy(mut self, x: f32, y: f32) -> Self {
         self.style()
             .layer
             .get_or_insert_with(Default::default)
-            .scale = scale;
+            .scale = crate::point(x, y);
+        self
+    }
+
+    /// The point `layer_scale` scales about, as fractions of the element's box, as CSS's
+    /// `transform-origin`: its center unless set.
+    fn layer_origin(mut self, x: f32, y: f32) -> Self {
+        self.style()
+            .layer
+            .get_or_insert_with(Default::default)
+            .origin = crate::point(x, y);
         self
     }
 
