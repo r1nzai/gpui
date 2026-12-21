@@ -66,7 +66,28 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub paint_layers: Vec<PaintLayer>,
     animations: Vec<SpriteAnimation>,
+    /// Layers being painted, innermost last: what is inserted goes into the last one.
+    open_layers: Vec<OpenLayer>,
+    /// The union of what has been inserted, which a layer's texture has to cover.
+    painted_bounds: Option<Bounds<ScaledPixels>>,
+}
+
+impl Debug for Scene {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scene")
+            .field("paint_operations", &self.paint_operations.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A layer whose content (or mask) is still being painted.
+struct OpenLayer {
+    layer: PaintLayer,
+    content: Scene,
+    mask: Option<Scene>,
+    painting_mask: bool,
 }
 
 #[expect(missing_docs)]
@@ -86,7 +107,94 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.paint_layers.clear();
         self.animations.clear();
+        self.open_layers.clear();
+        self.painted_bounds = None;
+    }
+
+    /// Whether what is painted now goes into a layer.
+    pub(crate) fn in_layer(&self) -> bool {
+        !self.open_layers.is_empty()
+    }
+
+    /// The scene that is painted into now: the innermost open layer's content or mask.
+    fn target(&mut self) -> Option<&mut Scene> {
+        let open = self.open_layers.last_mut()?;
+        Some(if open.painting_mask {
+            open.mask.get_or_insert_with(Scene::default)
+        } else {
+            &mut open.content
+        })
+    }
+
+    /// Starts a layer: what is painted until [`Self::pop_effects`] is drawn offscreen, then
+    /// composited as `layer` describes. Its `bounds` are worked out from what is painted.
+    pub fn push_effects(&mut self, layer: PaintLayer) {
+        self.paint_operations
+            .push(PaintOperation::StartEffects(Box::new(layer.clone())));
+        self.open_layers.push(OpenLayer {
+            layer,
+            content: Scene::default(),
+            mask: None,
+            painting_mask: false,
+        });
+    }
+
+    /// What is painted from here until [`Self::pop_effects`] masks the open layer: its alpha
+    /// is how much of the content shows.
+    pub fn start_mask(&mut self) {
+        self.paint_operations.push(PaintOperation::StartMask);
+        if let Some(open) = self.open_layers.last_mut() {
+            open.painting_mask = true;
+            open.mask.get_or_insert_with(Scene::default);
+        }
+    }
+
+    pub fn pop_effects(&mut self) {
+        self.paint_operations.push(PaintOperation::EndEffects);
+        let Some(OpenLayer {
+            mut layer,
+            mut content,
+            mut mask,
+            ..
+        }) = self.open_layers.pop()
+        else {
+            return;
+        };
+        let Some(mut bounds) = content.painted_bounds else {
+            return;
+        };
+        if let Some(mask) = &mask {
+            match mask.painted_bounds {
+                Some(mask_bounds) => bounds = bounds.intersect(&mask_bounds),
+                None => return,
+            }
+        }
+        if let Some(shadow) = &layer.shadow {
+            let reach = ScaledPixels((shadow.blur * BACKDROP_BLUR_REACH).ceil());
+            let shadowed = bounds + shadow.offset;
+            bounds = bounds.union(&shadowed.dilate(reach));
+        }
+        let bounds = bounds.intersect(&layer.layer_mask.bounds);
+        let origin = bounds.origin.map(|x| ScaledPixels(x.0.floor()));
+        let corner = bounds.bottom_right().map(|x| ScaledPixels(x.0.ceil()));
+        layer.bounds = Bounds::from_corners(origin, corner);
+        if layer.bounds.is_empty() {
+            return;
+        }
+        content.finish();
+        if let Some(mask) = &mut mask {
+            mask.finish();
+        }
+        layer.content = Rc::new(content);
+        layer.mask = mask.map(Rc::new);
+        match self.target() {
+            Some(target) => target.insert_primitive(layer),
+            None => {
+                self.try_insert_primitive(Primitive::Layer(layer));
+            }
+        }
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -98,6 +206,12 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
+        if let Some(target) = self.target() {
+            target.insert_animated_sprite(sprite, animation);
+            self.paint_operations
+                .push(PaintOperation::Primitive(sprite.into()));
+            return;
+        }
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
         }
@@ -136,6 +250,11 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        if let Some(target) = self.target() {
+            target.push_layer();
+            self.paint_operations.push(PaintOperation::StartLayer);
+            return;
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
@@ -148,6 +267,11 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        if let Some(target) = self.target() {
+            target.pop_layer();
+            self.paint_operations.push(PaintOperation::EndLayer);
+            return;
+        }
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
             while let Some(layer) = self.layers.pop_front() {
@@ -226,10 +350,21 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+        if let Some(target) = self.target() {
+            let kept = target.try_insert_primitive(primitive.clone());
+            self.paint_operations
+                .push(PaintOperation::Primitive(primitive));
+            return kept;
+        }
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
         }
+        let painted = primitive.order_bounds();
+        self.painted_bounds = Some(match self.painted_bounds {
+            Some(bounds) => bounds.union(&painted),
+            None => painted,
+        });
 
         let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last()
@@ -286,12 +421,15 @@ impl Scene {
                 order,
                 ..native_view
             }),
+            Primitive::Layer(layer) => self.paint_layers.push(PaintLayer { order, ..layer }),
         }
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
+                // Layers are rebuilt from the effects around their content.
+                PaintOperation::Primitive(Primitive::Layer(_)) => {}
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
                     if let Primitive::MonochromeSprite(sprite) = primitive
@@ -305,12 +443,16 @@ impl Scene {
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartEffects(layer) => self.push_effects((**layer).clone()),
+                PaintOperation::StartMask => self.start_mask(),
+                PaintOperation::EndEffects => self.pop_effects(),
             }
         }
     }
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+        debug_assert!(self.open_layers.is_empty(), "unbalanced effect layers");
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.backdrops, keys, |backdrop| (backdrop.order, 0));
@@ -327,6 +469,7 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.paint_layers.sort_by_key(|layer| layer.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -398,6 +541,8 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+            layers_start: 0,
+            layers_iter: self.paint_layers.iter().peekable(),
         }
     }
 }
@@ -471,6 +616,7 @@ pub(crate) enum PrimitiveKind {
     MonochromeSprite,
     SubpixelSprite,
     PolychromeSprite,
+    Layer,
     Surface,
     NativeView,
 }
@@ -489,6 +635,7 @@ impl PrimitiveKind {
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
+            Self::Layer => Self::PolychromeSprite,
             kind => kind,
         }
     }
@@ -504,6 +651,9 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer,
     EndLayer,
+    StartEffects(Box<PaintLayer>),
+    StartMask,
+    EndEffects,
 }
 
 #[derive(Clone)]
@@ -519,6 +669,7 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+    Layer(PaintLayer),
 }
 
 #[expect(missing_docs)]
@@ -535,6 +686,7 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::Layer(_) => PrimitiveKind::Layer,
         }
     }
 
@@ -550,6 +702,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
+            Primitive::Layer(layer) => &layer.bounds,
         }
     }
 
@@ -557,6 +710,7 @@ impl Primitive {
         match self {
             Primitive::MonochromeSprite(sprite) => sprite.transformation,
             Primitive::SubpixelSprite(sprite) => sprite.transformation,
+            Primitive::Layer(layer) => layer.transformation,
             _ => TransformationMatrix::unit(),
         }
     }
@@ -591,6 +745,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+            Primitive::Layer(layer) => &layer.content_mask,
         }
     }
 }
@@ -623,6 +778,8 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+    layers_start: usize,
+    layers_iter: Peekable<slice::Iter<'a, PaintLayer>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -668,6 +825,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .peek()
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
+            ),
+            (
+                self.layers_iter.peek().map(|layer| layer.order),
+                PrimitiveKind::Layer,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -844,6 +1005,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                     native_views_start..native_views_end,
                 ))
             }
+            PrimitiveKind::Layer => {
+                let layers_start = self.layers_start;
+                let mut layers_end = layers_start + 1;
+                self.layers_iter.next();
+                while self
+                    .layers_iter
+                    .next_if(|layer| (layer.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    layers_end += 1;
+                }
+                self.layers_start = layers_end;
+                Some(PrimitiveBatch::Layers(layers_start..layers_end))
+            }
         }
     }
 }
@@ -878,6 +1053,7 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
+    Layers(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -912,7 +1088,89 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
+            Self::Layers(range) => format!("layers ({})", range.len()),
         }
+    }
+}
+
+/// A group of primitives drawn offscreen, then composited with effects, as CSS draws an
+/// element with group opacity, a transform, a mask or a text shadow.
+#[derive(Clone, Debug)]
+#[expect(missing_docs)]
+pub struct PaintLayer {
+    pub order: DrawOrder,
+    /// The region the layer's texture covers, in device pixels before the transformation.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Clips what the layer's content paints, before the transformation.
+    pub layer_mask: ContentMask<ScaledPixels>,
+    /// Clips the composited layer, on screen.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// How much of the composited layer shows.
+    pub opacity: f32,
+    /// Where the layer's content is composited.
+    pub transformation: TransformationMatrix,
+    /// A gradient whose alpha masks the content, laid out on its bounds, as CSS's `mask-image`.
+    pub mask_gradient: Option<(Bounds<ScaledPixels>, Background)>,
+    /// A blurred copy of the content's alpha, drawn under it, as CSS's `text-shadow`.
+    pub shadow: Option<LayerShadow>,
+    pub content: Rc<Scene>,
+    /// A scene whose alpha masks the content.
+    pub mask: Option<Rc<Scene>>,
+}
+
+/// What a renderer's layer shader reads to composite a [`PaintLayer`].
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct LayerComposite {
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: Bounds<ScaledPixels>,
+    pub transformation: TransformationMatrix,
+    pub opacity: f32,
+    /// 1: masked by the mask texture; 2: has a shadow; 4: masked by `mask_background`.
+    pub flags: u32,
+    pub shadow_color: Hsla,
+    pub shadow_offset: Point<ScaledPixels>,
+    pub mask_bounds: Bounds<ScaledPixels>,
+    pub mask_background: Background,
+    /// Keeps the record a whole number of four-word texels for the WebGL decoder.
+    pub pad: [u32; 4],
+}
+
+impl PaintLayer {
+    /// The layer as its shader reads it, drawn from `bounds`: the region its texture holds.
+    pub fn composite(&self, bounds: Bounds<ScaledPixels>) -> LayerComposite {
+        let (mask_bounds, mask_background) = self.mask_gradient.unwrap_or_default();
+        LayerComposite {
+            bounds,
+            content_mask: self.content_mask.bounds,
+            transformation: self.transformation,
+            opacity: self.opacity,
+            flags: self.mask.is_some() as u32
+                | (self.shadow.is_some() as u32) << 1
+                | (self.mask_gradient.is_some() as u32) << 2,
+            shadow_color: self.shadow.map(|shadow| shadow.color).unwrap_or_default(),
+            shadow_offset: self.shadow.map(|shadow| shadow.offset).unwrap_or_default(),
+            mask_bounds,
+            mask_background,
+            pad: [0; 4],
+        }
+    }
+}
+
+/// The shadow a layer casts: its content's alpha, blurred, in one color.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct LayerShadow {
+    pub color: Hsla,
+    /// The standard deviation of the blur, in device pixels.
+    pub blur: f32,
+    pub offset: Point<ScaledPixels>,
+}
+
+impl From<PaintLayer> for Primitive {
+    fn from(layer: PaintLayer) -> Self {
+        Primitive::Layer(layer)
     }
 }
 
@@ -954,6 +1212,9 @@ pub struct Quad {
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
+    pub background_clip: BackgroundClip,
+    /// Keeps a quad a whole number of four-word texels for the WebGL decoder.
+    pub pad: [u32; 3],
 }
 
 impl From<Quad> for Primitive {
@@ -1004,6 +1265,20 @@ impl From<Shadow> for Primitive {
     fn from(shadow: Shadow) -> Self {
         Primitive::Shadow(shadow)
     }
+}
+
+/// Where a background is painted, as CSS's `background-clip`.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[repr(C)]
+pub enum BackgroundClip {
+    /// Under the border and inside it.
+    #[default]
+    BorderBox = 0,
+    /// Only under the border, over the border's color and laid out on the border box, as CSS's
+    /// `border-area` with `background-origin: border-box`.
+    BorderArea = 1,
+    /// Only where the element's children paint, which they then don't, as CSS's `text`.
+    Text = 2,
 }
 
 /// The style of a border.

@@ -5,11 +5,12 @@ use std::{
 };
 
 use crate::{
-    AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
-    CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, LetterSpacing,
-    Pixels, Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun,
-    Window, black, phi, point, px, quad, rems, size,
+    AbsoluteLength, App, Background, BackgroundClip, BackgroundTag, BorderStyle, Bounds,
+    ContentMask, Corners, CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges,
+    EdgesRefinement, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla,
+    LayerEffects, Length, LetterSpacing, Pixels, Point, PointRefinement, Rgba, SharedString, Size,
+    SizeRefinement, Styled, TextRun, Window, black, phi, point, px, quad, rems, size,
+    transparent_black,
 };
 use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
@@ -297,6 +298,12 @@ pub struct Style {
     /// Saturate the blurred backdrop, like CSS `backdrop-filter: saturate()`
     pub backdrop_saturation: Option<f32>,
 
+    /// Draws the element and its children offscreen, then composites them with these effects.
+    pub layer: Option<LayerStyle>,
+
+    /// Where the background is painted, as CSS's `background-clip`.
+    pub background_clip: BackgroundClip,
+
     /// The text style of this element
     #[refineable]
     pub text: TextStyleRefinement,
@@ -489,6 +496,45 @@ pub struct TextStyle {
 
     /// Space after each character, in ems of the font size, as CSS's `letter-spacing`.
     pub letter_spacing: LetterSpacing,
+
+    /// A blurred copy of the text drawn under it, as CSS's `text-shadow`.
+    pub shadow: Option<TextShadow>,
+}
+
+/// A text shadow, as CSS's `text-shadow`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TextShadow {
+    /// The shadow's color.
+    pub color: Hsla,
+    /// The blur radius, as CSS's: twice the gaussian's standard deviation.
+    pub blur: Pixels,
+    /// How far the shadow is moved.
+    pub offset: Point<Pixels>,
+}
+
+/// Group effects for an element and its children, as CSS applies `opacity`, `scale`,
+/// `translate` and `mask-image` to the element as a whole.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LayerStyle {
+    /// How much of the group shows.
+    pub opacity: f32,
+    /// Scales the group about its center.
+    pub scale: f32,
+    /// Moves the group.
+    pub translate: Point<Pixels>,
+    /// A gradient laid out on the element, whose alpha masks the group.
+    pub mask: Option<Background>,
+}
+
+impl Default for LayerStyle {
+    fn default() -> Self {
+        Self {
+            opacity: 1.,
+            scale: 1.,
+            translate: Point::default(),
+            mask: None,
+        }
+    }
 }
 
 impl Default for TextStyle {
@@ -511,6 +557,7 @@ impl Default for TextStyle {
             text_align: TextAlign::default(),
             line_clamp: None,
             letter_spacing: LetterSpacing::default(),
+            shadow: None,
         }
     }
 }
@@ -703,6 +750,30 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
+        let Some(layer) = &self.layer else {
+            self.paint_box(bounds, window, cx, continuation);
+            return;
+        };
+        let effects = LayerEffects {
+            opacity: layer.opacity,
+            scale: layer.scale,
+            origin: bounds.center(),
+            translate: layer.translate,
+            mask_gradient: layer.mask.map(|mask| (mask, bounds)),
+            shadow: None,
+        };
+        window.paint_effects(effects, |window| {
+            self.paint_box(bounds, window, cx, continuation)
+        });
+    }
+
+    fn paint_box(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
         #[cfg(debug_assertions)]
         if self.debug_below {
             cx.set_global(DebugBelow)
@@ -734,7 +805,8 @@ impl Style {
                 Some(color) => match color.tag {
                     BackgroundTag::Solid
                     | BackgroundTag::PatternSlash
-                    | BackgroundTag::Checkerboard => color.solid,
+                    | BackgroundTag::Checkerboard
+                    | BackgroundTag::DotGrid => color.solid,
 
                     BackgroundTag::LinearGradient | BackgroundTag::RadialGradient => color
                         .colors
@@ -750,15 +822,33 @@ impl Style {
                 Some(color) if color.tag != BackgroundTag::Solid => border_widths,
                 _ => Edges::default(),
             };
-            window.paint_quad(quad(
-                bounds,
-                corner_radii,
-                background_color.unwrap_or_default(),
-                background_borders,
-                border_color,
-                self.border_style,
-            ));
+            match self.background_clip {
+                BackgroundClip::BorderBox => window.paint_quad(quad(
+                    bounds,
+                    corner_radii,
+                    background_color.unwrap_or_default(),
+                    background_borders,
+                    border_color,
+                    self.border_style,
+                )),
+                // The border is painted with it, under it.
+                BackgroundClip::BorderArea => window.paint_quad(
+                    quad(
+                        bounds,
+                        corner_radii,
+                        background_color.unwrap_or_default(),
+                        border_widths,
+                        self.border_color.unwrap_or(border_color),
+                        self.border_style,
+                    )
+                    .background_clip(BackgroundClip::BorderArea),
+                ),
+                // Painted with the children, below.
+                BackgroundClip::Text => {}
+            }
         }
+        let background_in_border = self.background_clip == BackgroundClip::BorderArea
+            && background_color.is_some_and(|color| !color.is_transparent());
 
         // As in CSS, inset shadows fall inside the border, on the padding box.
         let padding_box = Bounds::from_corners(
@@ -787,9 +877,30 @@ impl Style {
         };
         window.paint_inset_shadows(padding_box, padding_radii, &self.box_shadow);
 
-        continuation(window, cx);
+        match background_color {
+            Some(background)
+                if self.background_clip == BackgroundClip::Text && !background.is_transparent() =>
+            {
+                // The children are the mask: only their alpha shows, of the background.
+                window.paint_masked_effects(
+                    LayerEffects::default(),
+                    |window| {
+                        window.paint_quad(quad(
+                            bounds,
+                            corner_radii,
+                            background,
+                            border_widths,
+                            transparent_black(),
+                            self.border_style,
+                        ))
+                    },
+                    |window| continuation(window, cx),
+                );
+            }
+            _ => continuation(window, cx),
+        }
 
-        if self.is_border_visible() {
+        if self.is_border_visible() && !background_in_border {
             let mut background = self.border_color.unwrap_or_default();
             background.a = 0.;
             window.paint_quad(quad(
@@ -855,6 +966,8 @@ impl Default for Style {
             box_shadow: Default::default(),
             backdrop_blur: None,
             backdrop_saturation: None,
+            layer: None,
+            background_clip: BackgroundClip::BorderBox,
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,

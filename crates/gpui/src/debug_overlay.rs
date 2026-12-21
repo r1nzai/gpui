@@ -225,6 +225,8 @@ fn solid_quad(
         border_color: transparent_black(),
         corner_radii: Corners::default(),
         border_widths: Edges::default(),
+        background_clip: Default::default(),
+        pad: [0; 3],
     }
 }
 

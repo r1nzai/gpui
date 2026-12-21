@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, LayerComposite, PaintedPath, PrimitiveBatch,
+    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -110,6 +110,23 @@ struct BackdropViews {
     scratch: wgpu::TextureView,
 }
 
+/// A texture drawn into and then sampled, which holds a layer.
+struct OffscreenTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+}
+
+/// A layer's textures this frame, by index into the layer pool.
+struct LayerTextures {
+    /// The region of the frame the textures hold.
+    region: Bounds<ScaledPixels>,
+    content: usize,
+    mask: Option<usize>,
+    shadow: Option<usize>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PodBounds {
@@ -168,6 +185,7 @@ struct WgpuPipelines {
     surfaces: wgpu::RenderPipeline,
     backdrops: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
+    layers: wgpu::RenderPipeline,
     target_format: wgpu::TextureFormat,
     premultiplied_alpha: bool,
 }
@@ -205,6 +223,7 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    layers: InstanceBinding,
 }
 
 struct WgpuBindGroupLayouts {
@@ -213,6 +232,8 @@ struct WgpuBindGroupLayouts {
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+    /// A layer's content, sampler, mask and shadow.
+    layer_textures: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -263,6 +284,11 @@ struct WgpuRendererCore {
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
     backdrop_targets: Option<BackdropTargets>,
+    /// A frame-sized texture each layer is drawn into, before its region is copied out.
+    layer_scratch: Option<OffscreenTexture>,
+    /// Textures that hold layers, kept from frame to frame while they're used.
+    layer_pool: Vec<(OffscreenTexture, bool)>,
+    layer_textures: FxHashMap<*const Scene, LayerTextures>,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -714,12 +740,38 @@ impl WgpuRendererCore {
             ],
         });
 
+        let sampled_texture = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layer_textures = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("layer_textures_layout"),
+            entries: &[
+                sampled_texture(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                sampled_texture(2),
+                sampled_texture(3),
+            ],
+        });
+
         WgpuBindGroupLayouts {
             globals,
             instances,
             path_tiles,
             texture,
             surfaces,
+            layer_textures,
         }
     }
 
@@ -1038,6 +1090,24 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        // A layer's texture holds premultiplied color, whatever the frame's alpha mode.
+        let layers = create_pipeline(
+            "layers",
+            "vs_layer",
+            "fs_layer",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.layer_textures),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            false,
+            &shader_module,
+        );
+
         // Blur passes replace their whole target, so they need neither blending nor depth.
         let blur = {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1091,6 +1161,7 @@ impl WgpuRendererCore {
             surfaces,
             backdrops,
             blur,
+            layers,
             target_format: surface_format,
             premultiplied_alpha,
         }
@@ -1401,6 +1472,9 @@ impl WgpuRendererCore {
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
             backdrop_targets: None,
+            layer_scratch: None,
+            layer_pool: Vec::new(),
+            layer_textures: FxHashMap::default(),
             #[cfg(all(
                 not(target_family = "wasm"),
                 any(test, feature = "bench-support", feature = "test-support")
@@ -1467,11 +1541,248 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color, queries)
+        self.layer_textures.clear();
+        for (_, used) in &mut self.layer_pool {
+            *used = false;
+        }
+        self.prepare_layers(scene, size)
+            .and_then(|()| {
+                // Textures no layer used this frame are let go.
+                self.layer_pool.retain(|(_, used)| *used);
+                self.record_frame(scene, target_view, size, clear_color, queries)
+            })
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
             })
+    }
+
+    /// Draws each layer in `scene`, those inside it first, into textures of its own.
+    fn prepare_layers(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+        let frame = Bounds::new(
+            gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+            gpui::size(
+                ScaledPixels(size.width.0 as f32),
+                ScaledPixels(size.height.0 as f32),
+            ),
+        );
+        for layer in &scene.paint_layers {
+            self.prepare_layers(&layer.content, size)?;
+            if let Some(mask) = &layer.mask {
+                self.prepare_layers(mask, size)?;
+            }
+            let region = layer.bounds.intersect(&frame);
+            if region.size.width.0 < 1. || region.size.height.0 < 1. {
+                continue;
+            }
+            let content = self.draw_offscreen(&layer.content, region, size)?;
+            let mask = match &layer.mask {
+                Some(mask) => Some(self.draw_offscreen(mask, region, size)?),
+                None => None,
+            };
+            let shadow = match layer.shadow {
+                Some(shadow) => Some(self.blur_offscreen(content, shadow.blur)?),
+                None => None,
+            };
+            self.layer_textures.insert(
+                Rc::as_ptr(&layer.content),
+                LayerTextures {
+                    region,
+                    content,
+                    mask,
+                    shadow,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Draws `scene` into the scratch texture, then copies `region` of it into a pooled texture.
+    fn draw_offscreen(
+        &mut self,
+        scene: &Scene,
+        region: Bounds<ScaledPixels>,
+        size: Size<DevicePixels>,
+    ) -> Result<usize> {
+        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+        if self
+            .layer_scratch
+            .as_ref()
+            .is_none_or(|scratch| scratch.width != width || scratch.height != height)
+        {
+            self.layer_scratch =
+                Some(self.create_offscreen_texture("layer_scratch", width, height));
+        }
+        let scratch = self
+            .layer_scratch
+            .as_ref()
+            .context("layer scratch missing")?;
+        let (scratch_texture, scratch_view) = (scratch.texture.clone(), scratch.view.clone());
+        self.record_frame(scene, &scratch_view, size, wgpu::Color::TRANSPARENT, None)?;
+
+        let left = region.origin.x.0 as u32;
+        let top = region.origin.y.0 as u32;
+        let right = (region.origin.x.0 + region.size.width.0) as u32;
+        let bottom = (region.origin.y.0 + region.size.height.0) as u32;
+        let index = self.pooled_texture(right - left, bottom - top);
+        let mut encoder =
+            self.resources()
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("layer_copy_encoder"),
+                });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &scratch_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: left,
+                    y: top,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            self.layer_pool[index].0.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: right - left,
+                height: bottom - top,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.resources()
+            .queue
+            .submit(std::iter::once(encoder.finish()));
+        Ok(index)
+    }
+
+    /// Blurs pooled texture `source` by `sigma` into another, for a layer's shadow.
+    fn blur_offscreen(&mut self, source: usize, sigma: f32) -> Result<usize> {
+        let (width, height) = {
+            let source = &self.layer_pool[source].0;
+            (source.width, source.height)
+        };
+        let across = self.pooled_texture(width, height);
+        let down = self.pooled_texture(width, height);
+        let passes = [[1., 0.], [0., 1.]].map(|direction| BlurPass {
+            direction,
+            sigma,
+            pad: 0,
+            bounds_min: [0., 0.],
+            bounds_max: [1., 1.],
+        });
+        let passes = self.write_instance_binding("layer_blur_bind_group", &mut 0, &passes)?;
+        let mut encoder =
+            self.resources()
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("layer_blur_encoder"),
+                });
+        let view = |index: usize| &self.layer_pool[index].0.view;
+        self.fullscreen_pass(&mut encoder, view(source), view(across), &passes, 0);
+        self.fullscreen_pass(&mut encoder, view(across), view(down), &passes, 1);
+        self.resources()
+            .queue
+            .submit(std::iter::once(encoder.finish()));
+        Ok(down)
+    }
+
+    /// A texture of this size from the pool that no layer uses yet this frame.
+    fn pooled_texture(&mut self, width: u32, height: u32) -> usize {
+        let free = self.layer_pool.iter().position(|(texture, used)| {
+            !used && texture.width == width && texture.height == height
+        });
+        let index = free.unwrap_or_else(|| {
+            let texture = self.create_offscreen_texture("layer_texture", width, height);
+            self.layer_pool.push((texture, false));
+            self.layer_pool.len() - 1
+        });
+        self.layer_pool[index].1 = true;
+        index
+    }
+
+    fn create_offscreen_texture(&self, label: &str, width: u32, height: u32) -> OffscreenTexture {
+        let texture = self
+            .resources()
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.resources().pipelines.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        OffscreenTexture {
+            texture,
+            view,
+            width,
+            height,
+        }
+    }
+
+    fn draw_layer(
+        &self,
+        scene: &Scene,
+        instances: &InstanceBinding,
+        index: usize,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let Some(textures) = self
+            .layer_textures
+            .get(&Rc::as_ptr(&scene.paint_layers[index].content))
+        else {
+            return;
+        };
+        let view = |index: usize| &self.layer_pool[index].0.view;
+        let content = view(textures.content);
+        let resources = self.resources();
+        // A binding the layer doesn't use still needs a texture: it gets its content.
+        let bind_group = resources
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("layer_textures_bind_group"),
+                layout: &resources.bind_group_layouts.layer_textures,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(content),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            textures.mask.map_or(content, view),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            textures.shadow.map_or(content, view),
+                        ),
+                    },
+                ],
+            });
+        pass.set_bind_group(2, &bind_group, &[]);
+        self.draw_instances(
+            instances,
+            &resources.pipelines.layers,
+            instance_range(index..index + 1),
+            pass,
+        );
     }
 
     fn record_frame(
@@ -1753,6 +2064,11 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
+                    PrimitiveBatch::Layers(range) => {
+                        for index in range {
+                            self.draw_layer(scene, &instance_bindings.layers, index, &mut pass);
+                        }
+                    }
                 }
             }
             if let Some(queries) = queries.as_deref_mut() {
@@ -2005,6 +2321,20 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.polychrome_sprites,
             )?,
+            layers: {
+                let composites = scene
+                    .paint_layers
+                    .iter()
+                    .map(|layer| {
+                        let region = self
+                            .layer_textures
+                            .get(&Rc::as_ptr(&layer.content))
+                            .map_or(layer.bounds, |textures| textures.region);
+                        layer.composite(region)
+                    })
+                    .collect::<Vec<LayerComposite>>();
+                self.write_instance_binding("layers_bind_group", instance_offset, &composites)?
+            },
         })
     }
 
@@ -3222,9 +3552,9 @@ impl RenderingParameters {
 mod tests {
     use super::*;
     use gpui::{
-        BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
-        PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-        Underline, linear_color_stop, linear_gradient,
+        BackgroundClip, BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla,
+        MonochromeSprite, PathCurve, PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow,
+        Size, SubpixelSprite, Underline, linear_color_stop, linear_gradient,
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
@@ -3258,6 +3588,8 @@ mod tests {
             border_color: color,
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
+            background_clip: Default::default(),
+            pad: [0; 3],
         }
     }
 
@@ -3280,7 +3612,83 @@ mod tests {
     #[cfg(target_os = "linux")]
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     #[cfg(target_os = "linux")]
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    #[cfg(target_os = "linux")]
     const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    #[cfg(target_os = "linux")]
+    fn layer(opacity: f32, translation: Point<ScaledPixels>) -> gpui::PaintLayer {
+        let everything = Bounds {
+            origin: Point::default(),
+            size: Size {
+                width: ScaledPixels(1e6),
+                height: ScaledPixels(1e6),
+            },
+        };
+        gpui::PaintLayer {
+            order: 0,
+            bounds: Bounds::default(),
+            layer_mask: ContentMask { bounds: everything },
+            content_mask: ContentMask { bounds: everything },
+            opacity,
+            transformation: gpui::TransformationMatrix::unit().translate(translation),
+            mask_gradient: None,
+            shadow: None,
+            content: Default::default(),
+            mask: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_composites_layers_moved_and_at_their_opacity() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::white()));
+        scene.push_effects(layer(
+            0.5,
+            Point {
+                x: ScaledPixels(32.),
+                y: ScaledPixels(0.),
+            },
+        ));
+        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
+        scene.pop_effects();
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+        assert_pixel(&image, 8, 16, WHITE);
+        assert_pixel(&image, 40, 16, [255, 128, 128, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_draws_a_layer_shadow_under_it() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::white()));
+        scene.push_effects(gpui::PaintLayer {
+            shadow: Some(gpui::LayerShadow {
+                color: gpui::black(),
+                blur: 0.0,
+                offset: Point {
+                    x: ScaledPixels(16.),
+                    y: ScaledPixels(0.),
+                },
+            }),
+            ..layer(1.0, Point::default())
+        });
+        scene.insert_primitive(solid_quad(8.0, 8.0, 16.0, 16.0, gpui::red()));
+        scene.pop_effects();
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+        assert_pixel(&image, 16, 16, RED);
+        assert_pixel(&image, 30, 16, BLACK);
+        assert_pixel(&image, 44, 16, WHITE);
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -3484,7 +3892,7 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 56 * 4);
+        assert_eq!(std::mem::size_of::<Quad>(), 60 * 4);
         assert_eq!(std::mem::size_of::<Shadow>(), 32 * 4);
         assert_eq!(std::mem::size_of::<gpui::Backdrop>(), 16 * 4);
         assert_eq!(std::mem::size_of::<BlurPass>(), 8 * 4);
@@ -3495,6 +3903,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<gpui::LayerComposite>(), 64 * 4);
     }
 
     #[test]
@@ -3564,6 +3973,8 @@ mod tests {
                 bottom: 32.0.into(),
                 left: 33.0.into(),
             },
+            background_clip: BackgroundClip::BorderArea,
+            pad: [0; 3],
         };
 
         let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&quad)) };
@@ -3629,6 +4040,11 @@ mod tests {
                 31.0_f32.to_bits(),
                 32.0_f32.to_bits(),
                 33.0_f32.to_bits(),
+                // The background clip, then padding.
+                1,
+                0,
+                0,
+                0,
             ]
         );
     }

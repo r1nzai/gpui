@@ -75,7 +75,7 @@ float quad_depth(uint quad_id, float depth_scale) {
 bool is_opaque_rectangle(Quad quad) {
   return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
          !has_rounded_corners(quad.corner_radii) &&
-         !has_border(quad.border_widths);
+         !has_border(quad.border_widths) && quad.background_clip == 0;
 }
 
 vertex QuadFragmentInput quad_vertex(
@@ -98,7 +98,7 @@ vertex QuadFragmentInput quad_vertex(
       to_device_position_impl(clipped.position, viewport_size);
   device_position.z = quad_depth(quad_id, *depth_scale);
   float4 border_color = hsla_to_rgba(quad.border_color);
-  bool simple = !is_shaped(quad) && quad.background.tag == 0u;
+  bool simple = !is_shaped(quad) && quad.background.tag == 0u && quad.background_clip == 0;
   PreparedBackground background = prepare_background(quad.background);
 
   return QuadFragmentInput{
@@ -116,14 +116,15 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   }
 
   Quad quad = quads[input.quad_id];
-  // As in CSS, a background is laid out on the padding box and repeats under the border.
+  // As in CSS, a background is laid out on the padding box and repeats under the border;
+  // a light in the border area is laid out on the border box.
   Bounds_ScaledPixels area = quad.bounds;
   area.origin.x += quad.border_widths.left;
   area.origin.y += quad.border_widths.top;
   area.size.width -= quad.border_widths.left + quad.border_widths.right;
   area.size.height -= quad.border_widths.top + quad.border_widths.bottom;
   float2 background_position = input.position.xy;
-  if (area.size.width > 0.0 && area.size.height > 0.0) {
+  if (quad.background_clip != 1 && area.size.width > 0.0 && area.size.height > 0.0) {
     float2 area_origin = float2(area.origin.x, area.origin.y);
     float2 area_size = float2(area.size.width, area.size.height);
     float2 offset = background_position - area_origin;
@@ -192,7 +193,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   // Fast path for points that must be part of the background
   if (is_within_inner_straight_border && !is_near_rounded_corner) {
-    return background;
+    return quad.background_clip == 1 ? float4(0.0) : background;
   }
 
   // Signed distance of the point to the outside edge of the quad's border
@@ -226,6 +227,9 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   float border_sdf = max(inner_sdf, outer_sdf);
 
   float4 color = background;
+  if (quad.background_clip == 1) {
+    color.a = 0.0;
+  }
   if (border_sdf < antialias_threshold) {
     float4 border_color = input.border_color;
 
@@ -403,8 +407,15 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
       }
     }
 
-    border_color.a *= saturate(antialias_threshold - inner_sdf);
-    color = over(background, border_color);
+    float ring = saturate(antialias_threshold - inner_sdf);
+    if (quad.background_clip == 1) {
+      // As CSS's border-area clip: the background over the border, only in the ring.
+      color = over(border_color, background);
+      color.a *= ring;
+    } else {
+      border_color.a *= ring;
+      color = over(background, border_color);
+    }
   }
 
   return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
@@ -1376,6 +1387,18 @@ float4 background_color(PreparedBackground prepared, Background background,
       float pattern = fmod(dot(position - origin, stripe_direction), pattern_period);
       float distance = min(pattern, pattern_period - pattern) - threshold;
       color.a *= saturate(0.5 - distance);
+      break;
+    }
+    case 5: {
+      // A dot centered in each cell, solid to radius_x and gone by radius_y.
+      float cell = background.gradient_angle_or_pattern_height;
+      float2 local = position - origin;
+      float2 to_center = local - (floor(local / cell) + 0.5) * cell;
+      float inner = background.radial.radius_x;
+      float outer = background.radial.radius_y;
+      float d = length(to_center);
+      color.a *= outer > inner ? 1.0 - saturate((d - inner) / (outer - inner))
+                               : (d < inner ? 1.0 : 0.0);
       break;
     }
     case 3: {

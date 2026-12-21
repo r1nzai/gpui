@@ -9,23 +9,23 @@ use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Backdrop, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
-    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    BackgroundClip, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode,
+    CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree,
+    DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global,
+    GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero,
+    KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayerShadow,
+    LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, PaintLayer, PaintedPath, Path, PathHash, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
+    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -5395,6 +5395,81 @@ impl Window {
         }
     }
 
+    /// Paints `content` offscreen, then composites it with `effects`, as CSS draws an element
+    /// with group opacity, a transform, `mask-image` or `text-shadow`. Unlike
+    /// [`Self::with_element_opacity`], the opacity applies to the group once.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_effects(&mut self, effects: LayerEffects, content: impl FnOnce(&mut Self)) {
+        self.paint_effects_impl(effects, content, None::<fn(&mut Self)>);
+    }
+
+    /// Like [`Self::paint_effects`], with `mask` painted too: its alpha is how much of
+    /// `content` shows, as CSS's `background-clip: text` or `mask` with an image.
+    pub fn paint_masked_effects(
+        &mut self,
+        effects: LayerEffects,
+        content: impl FnOnce(&mut Self),
+        mask: impl FnOnce(&mut Self),
+    ) {
+        self.paint_effects_impl(effects, content, Some(mask));
+    }
+
+    fn paint_effects_impl(
+        &mut self,
+        effects: LayerEffects,
+        content: impl FnOnce(&mut Self),
+        mask: Option<impl FnOnce(&mut Self)>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale_factor = self.scale_factor();
+        let origin = effects.origin.scale(scale_factor);
+        let transformation = TransformationMatrix::unit()
+            .translate(origin + effects.translate.scale(scale_factor))
+            .scale(size(effects.scale, effects.scale))
+            .translate(-origin);
+        let outer_mask = self.content_mask();
+        // What could show once transformed: the outer clip, mapped back into the content.
+        let inner_mask = ContentMask {
+            bounds: Bounds::from_corners(
+                (outer_mask.bounds.origin - effects.origin - effects.translate) / effects.scale
+                    + effects.origin,
+                (outer_mask.bounds.bottom_right() - effects.origin - effects.translate)
+                    / effects.scale
+                    + effects.origin,
+            ),
+        };
+        let layer = PaintLayer {
+            order: 0,
+            bounds: Bounds::default(),
+            layer_mask: inner_mask.scale(scale_factor),
+            content_mask: self.snapped_content_mask(),
+            opacity: effects.opacity * self.element_opacity(),
+            transformation,
+            mask_gradient: effects.mask_gradient.map(|(background, bounds)| {
+                (bounds.scale(scale_factor), background.scale(scale_factor))
+            }),
+            shadow: effects.shadow.map(|shadow| LayerShadow {
+                color: shadow.color,
+                blur: shadow.blur.0 * scale_factor / 2.,
+                offset: shadow.offset.scale(scale_factor),
+            }),
+            content: Default::default(),
+            mask: None,
+        };
+        self.next_frame.scene.push_effects(layer);
+        let opacity = mem::replace(&mut self.element_opacity, 1.0);
+        self.content_mask_stack.push(inner_mask);
+        content(self);
+        if let Some(mask) = mask {
+            self.next_frame.scene.start_mask();
+            mask(self);
+        }
+        self.content_mask_stack.pop();
+        self.element_opacity = opacity;
+        self.next_frame.scene.pop_effects();
+    }
+
     /// Blurs what has already been painted behind the given bounds, then saturates it, as CSS
     /// `backdrop-filter: blur() saturate()` does. Paint it before the element's background.
     ///
@@ -5536,6 +5611,8 @@ impl Window {
             corner_radii: quad.corner_radii.scale(self.scale_factor()),
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
+            background_clip: quad.background_clip,
+            pad: [0; 3],
         };
         self.insert_quad(quad);
     }
@@ -5555,8 +5632,10 @@ impl Window {
             return;
         }
 
+        let clipped_to_border = quad.background_clip == BackgroundClip::BorderArea;
         let plain_border = quad.corner_radii == Corners::default()
             && quad.border_style == BorderStyle::Solid
+            && !clipped_to_border
             && (!has_background || quad.border_color.is_opaque());
 
         // Splitting off the interior leaves only the strips around it for the
@@ -5586,12 +5665,18 @@ impl Window {
             return;
         }
 
-        if has_background {
+        if has_background && !clipped_to_border {
+            // A gradient keeps the border widths, which lay it out on the padding box.
+            let border_widths = if quad.background.as_solid().is_some() {
+                Edges::default()
+            } else {
+                quad.border_widths
+            };
             self.next_frame.scene.insert_primitive(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&inner_bounds),
                 },
-                border_widths: Edges::default(),
+                border_widths,
                 corner_radii: Corners::default(),
                 ..quad
             });
@@ -5774,6 +5859,11 @@ impl Window {
     }
 
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
+        // As in browsers, text drawn offscreen has no opaque color under it to blend with.
+        if self.next_frame.scene.in_layer() {
+            return false;
+        }
+
         // Checked first because it's cheap, while some platforms lock the window to read its
         // background appearance, and this runs for every glyph.
         if !self.platform_window.is_subpixel_rendering_supported() {
@@ -8839,9 +8929,19 @@ pub struct PaintQuad {
     pub border_color: Hsla,
     /// The style of the quad's borders.
     pub border_style: BorderStyle,
+    /// Where the background is painted.
+    pub background_clip: BackgroundClip,
 }
 
 impl PaintQuad {
+    /// Sets where the background is painted.
+    pub fn background_clip(self, background_clip: BackgroundClip) -> Self {
+        PaintQuad {
+            background_clip,
+            ..self
+        }
+    }
+
     /// Sets the corner radii of the quad.
     pub fn corner_radii(self, corner_radii: impl Into<Corners<Pixels>>) -> Self {
         PaintQuad {
@@ -8891,7 +8991,49 @@ pub fn quad(
         border_widths: border_widths.into(),
         border_color: border_color.into(),
         border_style,
+        background_clip: BackgroundClip::BorderBox,
     }
+}
+
+/// How [`Window::paint_effects`] composites its content, as CSS's group effects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerEffects {
+    /// How much of the composited layer shows, as CSS's `opacity`.
+    pub opacity: f32,
+    /// Scales the layer about `origin`, as CSS's `scale`.
+    pub scale: f32,
+    /// The point the layer scales about, as CSS's `transform-origin`.
+    pub origin: Point<Pixels>,
+    /// Moves the layer, as CSS's `translate`.
+    pub translate: Point<Pixels>,
+    /// A gradient whose alpha masks the layer, laid out on these bounds, as CSS's `mask-image`.
+    pub mask_gradient: Option<(Background, Bounds<Pixels>)>,
+    /// A blurred copy of the layer's alpha drawn under it, as CSS's `text-shadow`.
+    pub shadow: Option<LayerShadowStyle>,
+}
+
+impl Default for LayerEffects {
+    fn default() -> Self {
+        Self {
+            opacity: 1.,
+            scale: 1.,
+            origin: Point::default(),
+            translate: Point::default(),
+            mask_gradient: None,
+            shadow: None,
+        }
+    }
+}
+
+/// A layer's shadow, as CSS's `text-shadow`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerShadowStyle {
+    /// The shadow's color.
+    pub color: Hsla,
+    /// The blur radius, as CSS's: twice the gaussian's standard deviation.
+    pub blur: Pixels,
+    /// How far the shadow is moved.
+    pub offset: Point<Pixels>,
 }
 
 /// Creates a filled quad with the given bounds and background color.
@@ -8903,6 +9045,7 @@ pub fn fill(bounds: impl Into<Bounds<Pixels>>, background: impl Into<Background>
         border_widths: (0.).into(),
         border_color: transparent_black(),
         border_style: BorderStyle::default(),
+        background_clip: BackgroundClip::BorderBox,
     }
 }
 
@@ -8919,6 +9062,7 @@ pub fn outline(
         border_widths: (1.).into(),
         border_color: border_color.into(),
         border_style,
+        background_clip: BackgroundClip::BorderBox,
     }
 }
 

@@ -749,6 +749,7 @@ pub(crate) enum BackgroundTag {
     PatternSlash = 2,
     Checkerboard = 3,
     RadialGradient = 4,
+    DotGrid = 5,
 }
 
 /// A color space for color interpolation.
@@ -882,6 +883,11 @@ impl std::fmt::Debug for Background {
             BackgroundTag::RadialGradient => {
                 write!(f, "RadialGradient({:?}, {:?})", self.radial, self.colors)
             }
+            BackgroundTag::DotGrid => write!(
+                f,
+                "DotGrid({:?}, {}, {:?})",
+                self.solid, self.gradient_angle_or_pattern_height, self.radial
+            ),
             BackgroundTag::PatternSlash => write!(
                 f,
                 "PatternSlash({:?}, {})",
@@ -930,6 +936,28 @@ pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
         tag: BackgroundTag::Checkerboard,
         solid: color.into(),
         gradient_angle_or_pattern_height: size,
+        ..Default::default()
+    }
+}
+
+/// Creates a grid of dots, one centered in each `cell`-sized square from the top left: solid
+/// out to `radius`, fading out by `fade_to`, as CSS's tiled
+/// `radial-gradient(circle, color radius, transparent fade_to)`.
+pub fn dot_grid(
+    color: impl Into<Hsla>,
+    cell: Pixels,
+    radius: Pixels,
+    fade_to: Pixels,
+) -> Background {
+    Background {
+        tag: BackgroundTag::DotGrid,
+        solid: color.into(),
+        gradient_angle_or_pattern_height: cell.0,
+        radial: RadialGeometry {
+            radius_x: radius.0,
+            radius_y: fade_to.0.max(radius.0),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -1087,6 +1115,9 @@ impl Background {
         radial.center_y *= factor;
         radial.radius_x *= factor;
         radial.radius_y *= factor;
+        if background.tag == BackgroundTag::DotGrid {
+            background.gradient_angle_or_pattern_height *= factor;
+        }
         background
     }
 
@@ -1099,6 +1130,7 @@ impl Background {
             }
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
+            BackgroundTag::DotGrid => self.solid.is_transparent(),
         }
     }
 }

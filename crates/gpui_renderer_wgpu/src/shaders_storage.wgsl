@@ -57,3 +57,9 @@ fn load_backdrop(instance_id: u32) -> Backdrop {
 fn load_blur_pass(instance_id: u32) -> BlurPass {
     return b_blur_passes[instance_id];
 }
+
+@group(1) @binding(0) var<storage, read> b_layers: array<LayerComposite>;
+
+fn load_layer(instance_id: u32) -> LayerComposite {
+    return b_layers[instance_id];
+}

@@ -1,9 +1,9 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayerEffects,
+    LayerShadowStyle, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    SharedString, Size, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace,
+    Window, WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -581,7 +581,7 @@ impl Element for StyledText {
 #[derive(Default, Clone)]
 pub struct TextLayout(Rc<RefCell<Option<TextLayoutInner>>>);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum TextPaintPass {
     All,
     Background,
@@ -887,6 +887,36 @@ impl TextLayout {
         window: &mut Window,
         cx: &mut App,
     ) -> anyhow::Result<()> {
+        let text_style = window.text_style();
+        if let Some(shadow) = text_style.shadow
+            && pass != TextPaintPass::Background
+        {
+            if pass == TextPaintPass::All {
+                self.paint_lines(TextPaintPass::Background, window, cx)?;
+            }
+            let effects = LayerEffects {
+                shadow: Some(LayerShadowStyle {
+                    color: shadow.color,
+                    blur: shadow.blur,
+                    offset: shadow.offset,
+                }),
+                ..LayerEffects::default()
+            };
+            let mut result = Ok(());
+            window.paint_effects(effects, |window| {
+                result = self.paint_glyphs(TextPaintPass::Foreground, window, cx);
+            });
+            return result;
+        }
+        self.paint_glyphs(pass, window, cx)
+    }
+
+    fn paint_glyphs(
+        &self,
+        pass: TextPaintPass,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
         let element_state = self.0.borrow();
         let element_state = element_state
             .as_ref()
@@ -894,7 +924,6 @@ impl TextLayout {
         let bounds = element_state
             .bounds
             .context("prepaint has not been performed")?;
-
         let line_height = element_state.line_height;
         let mut line_origin = bounds.origin;
         let text_style = window.text_style();

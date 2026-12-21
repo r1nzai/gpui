@@ -1,5 +1,7 @@
 use std::{
+    collections::HashMap,
     ops::Range,
+    rc::Rc,
     slice,
     sync::{
         Arc,
@@ -9,10 +11,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, Backdrop, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath,
-    PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene,
-    Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
-    quad_depth_scale,
+    AtlasTextureId, Backdrop, Bounds, DevicePixels, GpuSpecs, LayerComposite, MonochromeSprite,
+    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(feature = "test-support")]
@@ -30,20 +32,21 @@ use windows::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
                 D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
-                D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
-                D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
-                D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
-                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
-                D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
-                ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BOX,
+                D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL,
+                D3D11_COLOR_WRITE_ENABLE_ALPHA, D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER,
+                D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK,
+                D3D11_DEFAULT_STENCIL_WRITE_MASK, D3D11_DEPTH_STENCIL_DESC,
+                D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK, D3D11_DEPTH_WRITE_MASK_ALL,
+                D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC,
+                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_STENCIL_OP_KEEP,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+                ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+                ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView,
+                ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -107,6 +110,21 @@ struct BackdropTargets {
     scratch: BackdropTarget,
 }
 
+/// Where the scene being drawn goes: the swap chain's buffer, or the layer scratch target.
+struct DrawTarget {
+    texture: ID3D11Texture2D,
+    view: Option<ID3D11RenderTargetView>,
+}
+
+/// A layer's textures this frame, by index into the layer pool.
+struct LayerTextures {
+    /// The region of the frame the textures hold.
+    region: Bounds<ScaledPixels>,
+    content: usize,
+    mask: Option<usize>,
+    shadow: Option<usize>,
+}
+
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
     hwnd: HWND,
@@ -119,6 +137,13 @@ pub struct D3D11Renderer {
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
     backdrop_targets: Option<BackdropTargets>,
+    /// What the scene being drawn goes into, while a frame is drawn.
+    target: Option<DrawTarget>,
+    /// A frame-sized texture each layer is drawn into, before its region is copied out.
+    layer_scratch: Option<BackdropTarget>,
+    /// Textures that hold layers, kept from frame to frame while they're used.
+    layer_pool: Vec<(BackdropTarget, bool)>,
+    layer_textures: HashMap<*const Scene, LayerTextures>,
 
     width: u32,
     height: u32,
@@ -167,6 +192,7 @@ struct DirectXRenderPipelines {
     poly_sprites: PipelineState<PolychromeSprite>,
     backdrop_pipeline: PipelineState<Backdrop>,
     blur_pipeline: PipelineState<BlurPass>,
+    layer_pipeline: PipelineState<LayerComposite>,
 }
 
 struct DirectXGlobalElements {
@@ -272,6 +298,10 @@ impl D3D11Renderer {
             font_rendering_params,
             invalidate_devices,
             backdrop_targets: None,
+            target: None,
+            layer_scratch: None,
+            layer_pool: Vec::new(),
+            layer_textures: HashMap::default(),
             width: 1,
             height: 1,
             skip_draws: false,
@@ -310,11 +340,9 @@ impl D3D11Renderer {
             }],
         )?;
         unsafe {
+            let target = self.target.as_ref().context("missing draw target")?;
             device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
+                target.view.as_ref().context("missing render target view")?,
                 clear_color,
             );
             device_context.ClearDepthStencilView(
@@ -327,7 +355,7 @@ impl D3D11Renderer {
                 0,
             );
             device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
+                Some(slice::from_ref(&target.view)),
                 resources.depth_stencil_view.as_ref(),
             );
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
@@ -380,6 +408,10 @@ impl D3D11Renderer {
 
             self.resources.take();
             self.backdrop_targets.take();
+            self.target.take();
+            self.layer_scratch.take();
+            self.layer_pool.clear();
+            self.layer_textures.clear();
             if let Some(devices) = &self.devices {
                 devices.device_context.OMSetRenderTargets(None, None);
                 devices.device_context.ClearState();
@@ -461,14 +493,191 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(
-            &match background_appearance {
-                WindowBackgroundAppearance::Opaque => [1.0f32; 4],
-                _ => [0.0f32; 4],
-            },
-            depth_scale,
+        self.layer_textures.clear();
+        for (_, used) in &mut self.layer_pool {
+            *used = false;
+        }
+        let result = self.prepare_layers(scene).and_then(|()| {
+            self.layer_pool.retain(|(_, used)| *used);
+            let resources = self.resources.as_ref().context("resources missing")?;
+            self.target = Some(DrawTarget {
+                texture: resources
+                    .render_target
+                    .clone()
+                    .context("render target missing")?,
+                view: resources.render_target_view.clone(),
+            });
+            self.draw_scene(
+                scene,
+                &match background_appearance {
+                    WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+                    _ => [0.0f32; 4],
+                },
+            )
+        });
+        // The swap chain can't resize while anything holds its buffer.
+        self.target = None;
+        result
+    }
+
+    /// Draws each layer in `scene`, those inside it first, into textures of its own.
+    fn prepare_layers(&mut self, scene: &Scene) -> Result<()> {
+        let frame = Bounds::new(
+            gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+            gpui::size(
+                ScaledPixels(self.width as f32),
+                ScaledPixels(self.height as f32),
+            ),
+        );
+        for layer in &scene.paint_layers {
+            self.prepare_layers(&layer.content)?;
+            if let Some(mask) = &layer.mask {
+                self.prepare_layers(mask)?;
+            }
+            let region = layer.bounds.intersect(&frame);
+            if region.size.width.0 < 1. || region.size.height.0 < 1. {
+                continue;
+            }
+            let content = self.draw_offscreen(&layer.content, region)?;
+            let mask = match &layer.mask {
+                Some(mask) => Some(self.draw_offscreen(mask, region)?),
+                None => None,
+            };
+            let shadow = match layer.shadow {
+                Some(shadow) => Some(self.blur_offscreen(content, shadow.blur)?),
+                None => None,
+            };
+            self.layer_textures.insert(
+                Rc::as_ptr(&layer.content),
+                LayerTextures {
+                    region,
+                    content,
+                    mask,
+                    shadow,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Draws `scene` into the scratch target, then copies `region` of it into a pooled texture.
+    fn draw_offscreen(&mut self, scene: &Scene, region: Bounds<ScaledPixels>) -> Result<usize> {
+        let (width, height) = (self.width, self.height);
+        if self.layer_scratch.as_ref().is_none_or(|scratch| {
+            scratch.viewport.Width as u32 != width || scratch.viewport.Height as u32 != height
+        }) {
+            let device = &self.devices.as_ref().context("devices missing")?.device;
+            self.layer_scratch = Some(create_backdrop_target(device, width, height)?);
+        }
+        let scratch = self
+            .layer_scratch
+            .as_ref()
+            .context("layer scratch missing")?;
+        self.target = Some(DrawTarget {
+            texture: scratch.texture.clone(),
+            view: scratch.target.clone(),
+        });
+        self.draw_scene(scene, &[0.0; 4])?;
+
+        let left = region.origin.x.0 as u32;
+        let top = region.origin.y.0 as u32;
+        let right = (region.origin.x.0 + region.size.width.0) as u32;
+        let bottom = (region.origin.y.0 + region.size.height.0) as u32;
+        let index = self.pooled_texture(right - left, bottom - top)?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let scratch = self
+            .layer_scratch
+            .as_ref()
+            .context("layer scratch missing")?;
+        unsafe {
+            devices.device_context.CopySubresourceRegion(
+                &self.layer_pool[index].0.texture,
+                0,
+                0,
+                0,
+                0,
+                &scratch.texture,
+                0,
+                Some(&D3D11_BOX {
+                    left,
+                    top,
+                    front: 0,
+                    right,
+                    bottom,
+                    back: 1,
+                }),
+            );
+        }
+        Ok(index)
+    }
+
+    /// Blurs pooled texture `source` by `sigma` into another, for a layer's shadow.
+    fn blur_offscreen(&mut self, source: usize, sigma: f32) -> Result<usize> {
+        let viewport = self.layer_pool[source].0.viewport;
+        let (width, height) = (viewport.Width as u32, viewport.Height as u32);
+        let across = self.pooled_texture(width, height)?;
+        let down = self.pooled_texture(width, height)?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let passes = [[1., 0.], [0., 1.]].map(|direction| BlurPass {
+            direction,
+            sigma,
+            pad: 0,
+            bounds_min: [0., 0.],
+            bounds_max: [1., 1.],
+        });
+        self.pipelines.blur_pipeline.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &passes,
         )?;
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        for (from, to, pass) in [(source, across, 0), (across, down, 1)] {
+            let (from, to) = (&self.layer_pool[from].0, &self.layer_pool[to].0);
+            unsafe {
+                let context = &devices.device_context;
+                context.OMSetRenderTargets(Some(slice::from_ref(&to.target)), None);
+                context.RSSetViewports(Some(slice::from_ref(&to.viewport)));
+            }
+            self.pipelines.blur_pipeline.draw_range_with_texture(
+                &devices.device_context,
+                slice::from_ref(&from.view),
+                batch_params,
+                slice::from_ref(&self.globals.sampler),
+                pass,
+                1,
+            )?;
+        }
+        Ok(down)
+    }
+
+    /// A texture of this size from the pool that no layer uses yet this frame.
+    fn pooled_texture(&mut self, width: u32, height: u32) -> Result<usize> {
+        let free = self.layer_pool.iter().position(|(texture, used)| {
+            !used
+                && texture.viewport.Width as u32 == width
+                && texture.viewport.Height as u32 == height
+        });
+        let index = match free {
+            Some(index) => index,
+            None => {
+                let device = &self.devices.as_ref().context("devices missing")?.device;
+                self.layer_pool
+                    .push((create_backdrop_target(device, width, height)?, false));
+                self.layer_pool.len() - 1
+            }
+        };
+        self.layer_pool[index].1 = true;
+        Ok(index)
+    }
+
+    /// Draws `scene` into the current target, cleared to `clear_color`.
+    fn draw_scene(&mut self, scene: &Scene, clear_color: &[f32; 4]) -> Result<()> {
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        self.pre_draw(clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
         // A backdrop blurs what was drawn before it, so the frame splits into segments at each
@@ -579,6 +788,9 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::Layers(range) => {
+                    range.into_iter().try_for_each(|index| self.draw_layer(scene, index))
+                }
                 PrimitiveBatch::Backdrops(range) => {
                     // Each backdrop blurs the frame as it stands, earlier backdrops included.
                     let depth = quad_depth(quad_cursor, depth_scale);
@@ -756,11 +968,8 @@ impl D3D11Renderer {
             .batch_params_buffer
             .as_ref()
             .context("batch params buffer missing")?;
-        let render_target = resources
-            .render_target
-            .as_ref()
-            .context("render target missing")?;
-        unsafe { context.CopyResource(&targets.frame.texture, render_target) };
+        let target = self.target.as_ref().context("missing draw target")?;
+        unsafe { context.CopyResource(&targets.frame.texture, &target.texture) };
         let (copy, across, down) = (first_pass, first_pass + 1, first_pass + 2);
         for (source, target, pass) in [
             (&targets.frame, &targets.half, copy),
@@ -783,10 +992,42 @@ impl D3D11Renderer {
         }
         unsafe {
             context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
+                Some(slice::from_ref(&target.view)),
                 resources.depth_stencil_view.as_ref(),
             );
+            context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
         }
+        Ok(())
+    }
+
+    fn draw_layer(&self, scene: &Scene, index: usize) -> Result<()> {
+        let Some(textures) = self
+            .layer_textures
+            .get(&Rc::as_ptr(&scene.paint_layers[index].content))
+        else {
+            return Ok(());
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let view =
+            |index: Option<usize>| index.and_then(|index| self.layer_pool[index].0.view.clone());
+        let extra = [view(textures.mask), view(textures.shadow)];
+        unsafe { devices.device_context.PSSetShaderResources(4, Some(&extra)) };
+        self.pipelines.layer_pipeline.draw_range_with_texture(
+            &devices.device_context,
+            slice::from_ref(&self.layer_pool[textures.content].0.view),
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            slice::from_ref(&self.globals.sampler),
+            index as u32,
+            1,
+        )?;
+        unsafe {
+            devices
+                .device_context
+                .PSSetShaderResources(4, Some(&[None, None]))
+        };
         Ok(())
     }
 
@@ -871,6 +1112,25 @@ impl D3D11Renderer {
                 &devices.device,
                 &devices.device_context,
                 &scene.shadows,
+            )?;
+        }
+
+        if !scene.paint_layers.is_empty() {
+            let composites = scene
+                .paint_layers
+                .iter()
+                .map(|layer| {
+                    let region = self
+                        .layer_textures
+                        .get(&Rc::as_ptr(&layer.content))
+                        .map_or(layer.bounds, |textures| textures.region);
+                    layer.composite(region)
+                })
+                .collect::<Vec<_>>();
+            self.pipelines.layer_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &composites,
             )?;
         }
 
@@ -1270,6 +1530,13 @@ impl DirectXRenderPipelines {
             4,
             create_blend_state(device)?,
         )?;
+        let layer_pipeline = PipelineState::new(
+            device,
+            "layer_pipeline",
+            ShaderModule::Layer,
+            4,
+            create_premultiplied_blend_state(device)?,
+        )?;
         let blur_pipeline = PipelineState::new(
             device,
             "blur_pipeline",
@@ -1291,6 +1558,7 @@ impl DirectXRenderPipelines {
             poly_sprites,
             backdrop_pipeline,
             blur_pipeline,
+            layer_pipeline,
         })
     }
 }
@@ -1830,6 +2098,24 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     }
 }
 
+/// Blends a color whose alpha is already multiplied in, as layers hold theirs.
+fn create_premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
 #[inline]
 fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
@@ -2043,6 +2329,7 @@ pub(crate) mod shader_resources {
         PolychromeSprite,
         Backdrop,
         Blur,
+        Layer,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2091,6 +2378,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::Backdrop, ShaderStage::Fragment) => compiled_shader!("backdrop_ps"),
             (ShaderModule::Blur, ShaderStage::Vertex) => compiled_shader!("blur_vs"),
             (ShaderModule::Blur, ShaderStage::Fragment) => compiled_shader!("blur_ps"),
+            (ShaderModule::Layer, ShaderStage::Vertex) => compiled_shader!("layer_vs"),
+            (ShaderModule::Layer, ShaderStage::Fragment) => compiled_shader!("layer_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

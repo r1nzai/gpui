@@ -148,7 +148,7 @@ fn read_transformation(cursor: ptr<function, InstanceCursor>) -> TransformationM
 fn load_quad(instance_id: u32) -> Quad {
     // Keep this fixed-layout decoder explicit. Some WebGL shader compilers fail
     // to optimize the cursor's branches and dynamic vector indexing for quads.
-    let first_texel_index = instance_id * 14u;
+    let first_texel_index = instance_id * 15u;
     let width = textureDimensions(t_instances).x;
     let texel0 = fetch_instance_texel(first_texel_index, width);
     let texel1 = fetch_instance_texel(first_texel_index + 1u, width);
@@ -164,6 +164,7 @@ fn load_quad(instance_id: u32) -> Quad {
     let texel11 = fetch_instance_texel(first_texel_index + 11u, width);
     let texel12 = fetch_instance_texel(first_texel_index + 12u, width);
     let texel13 = fetch_instance_texel(first_texel_index + 13u, width);
+    let texel14 = fetch_instance_texel(first_texel_index + 14u, width);
 
     let values0 = bitcast<vec4<f32>>(texel0);
     let values1 = bitcast<vec4<f32>>(texel1);
@@ -201,6 +202,10 @@ fn load_quad(instance_id: u32) -> Quad {
         Hsla(values11.x, values11.y, values11.z, values11.w),
         Corners(values12.x, values12.y, values12.z, values12.w),
         Edges(values13.x, values13.y, values13.z, values13.w),
+        texel14.x,
+        texel14.y,
+        texel14.z,
+        texel14.w,
     );
 }
 
@@ -321,5 +326,24 @@ fn load_blur_pass(instance_id: u32) -> BlurPass {
         read_word(&cursor),
         read_vec2_f32(&cursor),
         read_vec2_f32(&cursor),
+    );
+}
+
+fn load_layer(instance_id: u32) -> LayerComposite {
+    var cursor = instance_cursor(instance_id * 64u);
+    return LayerComposite(
+        read_bounds(&cursor),
+        read_bounds(&cursor),
+        read_transformation(&cursor),
+        read_f32(&cursor),
+        read_word(&cursor),
+        read_hsla(&cursor),
+        read_vec2_f32(&cursor),
+        read_bounds(&cursor),
+        read_background(&cursor),
+        0u,
+        0u,
+        0u,
+        0u,
     );
 }

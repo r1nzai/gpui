@@ -457,6 +457,18 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
             color.a *= saturate(0.5 - distance);
             break;
         }
+        case 5: {
+            // A dot centered in each cell, solid to radius_x and gone by radius_y.
+            float cell = background.gradient_angle_or_pattern_height;
+            float2 local = position - bounds.origin;
+            float2 to_center = local - (floor(local / cell) + 0.5) * cell;
+            float inner = background.radial.radius_x;
+            float outer = background.radial.radius_y;
+            float d = length(to_center);
+            color.a *= outer > inner ? 1.0 - saturate((d - inner) / (outer - inner))
+                                     : (d < inner ? 1.0 : 0.0);
+            break;
+        }
         case 3: {
             // checkerboard
             float cell_size = background.gradient_angle_or_pattern_height;
@@ -537,6 +549,11 @@ struct Quad {
     Hsla border_color;
     Corners corner_radii;
     Edges border_widths;
+    // 0u under the border and inside it; 1u only under the border, over its color.
+    uint background_clip;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 };
 
 bool has_rounded_corners(Corners corner_radii) {
@@ -569,7 +586,8 @@ bool is_opaque_rectangle(Quad quad) {
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
-        && !has_border(quad.border_widths);
+        && !has_border(quad.border_widths)
+        && quad.background_clip == 0u;
 }
 
 StructuredBuffer<Quad> quads: register(t1);
@@ -594,7 +612,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     output.position = device_position;
     output.position.z = quad_depth(quad_id);
     output.border_color = border_color;
-    bool simple = !is_shaped(quad) && quad.background.tag == 0u;
+    bool simple = !is_shaped(quad) && quad.background.tag == 0u && quad.background_clip == 0u;
     output.quad_id = quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.background = prepare_background(quad.background);
     return output;
@@ -606,13 +624,14 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     }
 
     Quad quad = quads[input.quad_id];
-    // As in CSS, a background is laid out on the padding box and repeats under the border.
+    // As in CSS, a background is laid out on the padding box and repeats under the border;
+    // a light in the border area is laid out on the border box.
     Bounds area = quad.bounds;
     area.origin += float2(quad.border_widths.left, quad.border_widths.top);
     area.size -= float2(quad.border_widths.left + quad.border_widths.right,
                         quad.border_widths.top + quad.border_widths.bottom);
     float2 background_position = input.position.xy;
-    if (area.size.x > 0.0 && area.size.y > 0.0) {
+    if (quad.background_clip != 1u && area.size.x > 0.0 && area.size.y > 0.0) {
         float2 offset = background_position - area.origin;
         background_position = area.origin + offset - area.size * floor(offset / area.size);
     } else {
@@ -678,7 +697,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 
     // Fast path for points that must be part of the background
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return background;
+        return quad.background_clip == 1u ? float4(0.0, 0.0, 0.0, 0.0) : background;
     }
 
     // Signed distance of the point to the outside edge of the quad's border
@@ -712,6 +731,9 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     float border_sdf = max(inner_sdf, outer_sdf);
 
     float4 color = background;
+    if (quad.background_clip == 1u) {
+        color.a = 0.0;
+    }
     if (border_sdf < antialias_threshold) {
         float4 border_color = input.border_color;
         // Dashed border logic when border_style == 1
@@ -884,8 +906,15 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
             }
         }
 
-        border_color.a *= saturate(antialias_threshold - inner_sdf);
-        color = over(background, border_color);
+        float ring = saturate(antialias_threshold - inner_sdf);
+        if (quad.background_clip == 1u) {
+            // As CSS's border-area clip: the background over the border, only in the ring.
+            color = over(border_color, background);
+            color.a *= ring;
+        } else {
+            border_color.a *= ring;
+            color = over(background, border_color);
+        }
     }
 
     return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
@@ -1590,4 +1619,81 @@ float4 blur_fragment(BlurFragmentInput input): SV_Target {
         weight += tap * 2.0;
     }
     return total / weight;
+}
+
+/*
+**
+**              Layers
+**
+*/
+
+struct LayerComposite {
+    Bounds bounds;
+    Bounds content_mask;
+    TransformationMatrix transformation;
+    float opacity;
+    // 1u: masked by t_layer_mask; 2u: has a shadow in t_layer_shadow; 4u: masked by mask_background.
+    uint flags;
+    Hsla shadow_color;
+    float2 shadow_offset;
+    Bounds mask_bounds;
+    Background mask_background;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+};
+
+StructuredBuffer<LayerComposite> layer_composites: register(t1);
+Texture2D<float4> t_layer_mask: register(t4);
+Texture2D<float4> t_layer_shadow: register(t5);
+
+struct LayerFragmentInput {
+    float4 position: SV_Position;
+    float2 uv: TEXCOORD0;
+    float2 local: TEXCOORD1;
+    nointerpolation uint layer_id: TEXCOORD2;
+};
+
+LayerFragmentInput layer_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    uint layer_id = batch_start_index + instance_id;
+    LayerComposite layer = layer_composites[layer_id];
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 local = layer.bounds.origin + unit_vertex * layer.bounds.size;
+    float2 screen = mul(local, layer.transformation.rotation_scale) + layer.transformation.translation;
+
+    LayerFragmentInput output;
+    output.position = to_device_position_impl(screen);
+    output.uv = unit_vertex;
+    output.local = local;
+    output.layer_id = layer_id;
+    return output;
+}
+
+// The layer's content (premultiplied), its shadow under it, masked, at its opacity.
+float4 layer_fragment(LayerFragmentInput input): SV_Target {
+    LayerComposite layer = layer_composites[input.layer_id];
+    float2 screen = input.position.xy;
+    float2 mask_end = layer.content_mask.origin + layer.content_mask.size;
+    if (any(screen < layer.content_mask.origin) || any(screen >= mask_end)) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    float4 color = t_sprite.SampleLevel(s_sprite, input.uv, 0.0);
+    if ((layer.flags & 2u) != 0u) {
+        float2 shadow_uv = input.uv - layer.shadow_offset / layer.bounds.size;
+        float shadow_alpha = t_layer_shadow.SampleLevel(s_sprite, shadow_uv, 0.0).a;
+        float4 shadow = hsla_to_rgba(layer.shadow_color);
+        shadow = float4(shadow.rgb * shadow.a, shadow.a) * shadow_alpha;
+        color += shadow * (1.0 - color.a);
+    }
+    float mask = 1.0;
+    if ((layer.flags & 1u) != 0u) {
+        mask *= t_layer_mask.SampleLevel(s_sprite, input.uv, 0.0).a;
+    }
+    if ((layer.flags & 4u) != 0u) {
+        PreparedBackground prepared = prepare_background(layer.mask_background);
+        mask *= background_color(prepared, layer.mask_background, layer.mask_bounds, input.local).a;
+    }
+    return color * (mask * layer.opacity);
 }

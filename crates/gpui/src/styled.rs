@@ -762,6 +762,63 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Composites this element and its children at `opacity` as one group, as CSS's
+    /// `opacity` does: where children overlap, they don't show through each other.
+    fn layer_opacity(mut self, opacity: f32) -> Self {
+        self.style()
+            .layer
+            .get_or_insert_with(Default::default)
+            .opacity = opacity;
+        self
+    }
+
+    /// Scales this element and its children about its center, as CSS's `scale`.
+    fn layer_scale(mut self, scale: f32) -> Self {
+        self.style()
+            .layer
+            .get_or_insert_with(Default::default)
+            .scale = scale;
+        self
+    }
+
+    /// Moves this element and its children where they're drawn, not where they're laid out,
+    /// as CSS's `translate`.
+    fn layer_translate(mut self, x: crate::Pixels, y: crate::Pixels) -> Self {
+        self.style()
+            .layer
+            .get_or_insert_with(Default::default)
+            .translate = crate::point(x, y);
+        self
+    }
+
+    /// Masks this element and its children by the alpha of `mask`, a gradient laid out on the
+    /// element, as CSS's `mask-image`.
+    fn mask_image(mut self, mask: impl Into<crate::Background>) -> Self {
+        self.style().layer.get_or_insert_with(Default::default).mask = Some(mask.into());
+        self
+    }
+
+    /// Sets where the background is painted, as CSS's `background-clip`.
+    fn background_clip(mut self, clip: crate::BackgroundClip) -> Self {
+        self.style().background_clip = Some(clip);
+        self
+    }
+
+    /// Draws a blurred copy of the text under it, as CSS's `text-shadow`.
+    fn text_shadow(
+        mut self,
+        color: impl Into<Hsla>,
+        blur: crate::Pixels,
+        offset: crate::Point<crate::Pixels>,
+    ) -> Self {
+        self.text_style().shadow = Some(crate::TextShadow {
+            color: color.into(),
+            blur,
+            offset,
+        });
+        self
+    }
+
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);

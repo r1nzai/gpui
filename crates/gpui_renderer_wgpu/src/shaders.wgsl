@@ -549,6 +549,17 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
             let distance = min(pattern, pattern_period - pattern) - threshold;
             color.a *= saturate(0.5 - distance);
         }
+        case 5u: {
+            // A dot centered in each cell, solid to radius_x and gone by radius_y.
+            let cell = background.gradient_angle_or_pattern_height;
+            let local = position - bounds.origin;
+            let to_center = local - (floor(local / cell) + 0.5) * cell;
+            let inner = background.radial.radius_x;
+            let outer = background.radial.radius_y;
+            let d = length(to_center);
+            color.a *= select(select(0.0, 1.0, d < inner),
+                1.0 - saturate((d - inner) / (outer - inner)), outer > inner);
+        }
         case 3u: {
             // checkerboard
             let cell_size = background.gradient_angle_or_pattern_height;
@@ -574,6 +585,11 @@ struct Quad {
     border_color: Hsla,
     corner_radii: Corners,
     border_widths: Edges,
+    // 0u under the border and inside it; 1u only under the border, over its color.
+    background_clip: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 fn has_rounded_corners(corner_radii: Corners) -> bool {
@@ -605,7 +621,8 @@ fn is_opaque_rectangle(quad: Quad) -> bool {
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
-        && !has_border(quad.border_widths);
+        && !has_border(quad.border_widths)
+        && quad.background_clip == 0u;
 }
 
 struct QuadVarying {
@@ -636,7 +653,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.position.z = quad_depth(instance_id);
 
     out.border_color = hsla_to_rgba(quad.border_color);
-    let simple = !is_shaped(quad) && quad.background.tag == 0u;
+    let simple = !is_shaped(quad) && quad.background.tag == 0u && quad.background_clip == 0u;
     out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     let background = prepare_background(quad.background);
     out.background_color0 = background.color0;
@@ -656,13 +673,14 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     let quad = load_quad(input.quad_id);
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_color2, input.background_color3, input.background_tag);
-    // As in CSS, a background is laid out on the padding box and repeats under the border.
+    // As in CSS, a background is laid out on the padding box and repeats under the border;
+    // a light in the border area is laid out on the border box.
     var area = quad.bounds;
     area.origin += vec2<f32>(quad.border_widths.left, quad.border_widths.top);
     area.size -= vec2<f32>(quad.border_widths.left + quad.border_widths.right,
                            quad.border_widths.top + quad.border_widths.bottom);
     var background_position = input.position.xy;
-    if (area.size.x > 0.0 && area.size.y > 0.0) {
+    if (quad.background_clip != 1u && area.size.x > 0.0 && area.size.y > 0.0) {
         let offset = background_position - area.origin;
         background_position = area.origin + offset - area.size * floor(offset / area.size);
     } else {
@@ -734,6 +752,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // However, that might negatively impact performance in the case of
     // reasonable sizes for rounded corners.
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
+        if (quad.background_clip == 1u) {
+            return vec4<f32>(0.0);
+        }
         return blend_color(background, 1.0);
     }
 
@@ -769,6 +790,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     let border_sdf = max(inner_sdf, outer_sdf);
 
     var color = background;
+    if (quad.background_clip == 1u) {
+        color.a = 0.0;
+    }
     if (border_sdf < antialias_threshold) {
         var border_color = input.border_color;
 
@@ -966,8 +990,15 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
             }
         }
 
-        border_color.a *= saturate(antialias_threshold - inner_sdf);
-        color = over(background, border_color);
+        let ring = saturate(antialias_threshold - inner_sdf);
+        if (quad.background_clip == 1u) {
+            // As CSS's border-area clip: the background over the border, only in the ring.
+            color = over(border_color, background);
+            color.a *= ring;
+        } else {
+            border_color.a *= ring;
+            color = over(background, border_color);
+        }
     }
 
     return blend_color(color, saturate(antialias_threshold - outer_sdf));
@@ -1691,4 +1722,76 @@ fn fs_blur(input: BlurVarying) -> @location(0) vec4<f32> {
         offset += 1.0;
     }
     return total / weight;
+}
+
+// --- layers --- //
+
+struct LayerComposite {
+    bounds: Bounds,
+    content_mask: Bounds,
+    transformation: TransformationMatrix,
+    opacity: f32,
+    // 1u: masked by t_layer_mask; 2u: has a shadow in t_layer_shadow; 4u: masked by mask_background.
+    flags: u32,
+    shadow_color: Hsla,
+    shadow_offset: vec2<f32>,
+    mask_bounds: Bounds,
+    mask_background: Background,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    pad3: u32,
+}
+
+@group(2) @binding(2) var t_layer_mask: texture_2d<f32>;
+@group(2) @binding(3) var t_layer_shadow: texture_2d<f32>;
+
+struct LayerVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) local: vec2<f32>,
+    @location(2) @interpolate(flat) layer_id: u32,
+}
+
+@vertex
+fn vs_layer(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> LayerVarying {
+    let layer = load_layer(instance_id);
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let local = layer.bounds.origin + unit_vertex * layer.bounds.size;
+    let screen = transpose(layer.transformation.rotation_scale) * local + layer.transformation.translation;
+
+    var out = LayerVarying();
+    out.position = to_device_position_impl(screen);
+    out.uv = unit_vertex;
+    out.local = local;
+    out.layer_id = instance_id;
+    return out;
+}
+
+// The layer's content (premultiplied), its shadow under it, masked, at its opacity.
+@fragment
+fn fs_layer(input: LayerVarying) -> @location(0) vec4<f32> {
+    let layer = load_layer(input.layer_id);
+    let screen = input.position.xy;
+    let mask_end = layer.content_mask.origin + layer.content_mask.size;
+    if (any(screen < layer.content_mask.origin) || any(screen >= mask_end)) {
+        return vec4<f32>(0.0);
+    }
+
+    var color = textureSampleLevel(t_sprite, s_sprite, input.uv, 0.0);
+    if ((layer.flags & 2u) != 0u) {
+        let shadow_uv = input.uv - layer.shadow_offset / layer.bounds.size;
+        let shadow_alpha = textureSampleLevel(t_layer_shadow, s_sprite, shadow_uv, 0.0).a;
+        let shadow = hsla_to_rgba(layer.shadow_color);
+        color += vec4<f32>(shadow.rgb * shadow.a, shadow.a) * shadow_alpha * (1.0 - color.a);
+    }
+    var mask = 1.0;
+    if ((layer.flags & 1u) != 0u) {
+        mask *= textureSampleLevel(t_layer_mask, s_sprite, input.uv, 0.0).a;
+    }
+    if ((layer.flags & 4u) != 0u) {
+        let prepared = prepare_background(layer.mask_background);
+        mask *= background_color(prepared, layer.mask_background, layer.mask_bounds, input.local).a;
+    }
+    return color * (mask * layer.opacity);
 }
