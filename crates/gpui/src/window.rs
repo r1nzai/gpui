@@ -1541,6 +1541,9 @@ pub struct Window {
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     /// How far the element being prepainted lies from its snapped bounds: text paints there.
     pub(crate) unsnapped_offset: Point<Pixels>,
+    /// Painting the text of an element with `background-clip: text`: only the text's shape
+    /// counts, so it is drawn as Blink draws it there, opaque black and without shadows.
+    pub(crate) painting_text_clip: bool,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2750,6 +2753,7 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             unsnapped_offset: Point::default(),
+            painting_text_clip: false,
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -4011,9 +4015,8 @@ impl Window {
             pad: 0,
             bounds: self.underline_bounds(origin, width, style),
             content_mask: self.snapped_content_mask(),
-            color: style
-                .color
-                .unwrap_or_default()
+            color: self
+                .text_clip_color(style.color.unwrap_or_default())
                 .opacity(self.element_opacity()),
             thickness: self.snap_stroke(style.thickness),
             wavy: style.wavy.into(),
@@ -5407,6 +5410,21 @@ impl Window {
         self.paint_effects_impl(effects, content, None::<fn(&mut Self)>);
     }
 
+    /// Paints the text of an element with `background-clip: text`, which only its shape shows.
+    pub(crate) fn paint_text_clip(&mut self, text: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.painting_text_clip, true);
+        text(self);
+        self.painting_text_clip = outer;
+    }
+
+    fn text_clip_color(&self, color: Hsla) -> Hsla {
+        if self.painting_text_clip {
+            crate::black()
+        } else {
+            color
+        }
+    }
+
     /// Like [`Self::paint_effects`], with `mask` painted too: its alpha is how much of
     /// `content` shows, as CSS's `background-clip: text` or `mask` with an image.
     pub fn paint_masked_effects(
@@ -5775,7 +5793,9 @@ impl Window {
             bounds,
             content_mask: self.snapped_content_mask(),
             thickness: self.snap_stroke(style.thickness),
-            color: style.color.unwrap_or_default().opacity(opacity),
+            color: self
+                .text_clip_color(style.color.unwrap_or_default())
+                .opacity(opacity),
             wavy: false.into(),
         });
     }
@@ -5798,6 +5818,7 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        let color = self.text_clip_color(color);
         let element_opacity = self.element_opacity();
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);

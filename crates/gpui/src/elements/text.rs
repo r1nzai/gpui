@@ -902,6 +902,7 @@ impl TextLayout {
         let text_style = window.text_style();
         if let Some(shadow) = text_style.shadow
             && pass != TextPaintPass::Background
+            && !window.painting_text_clip
         {
             if pass == TextPaintPass::All {
                 self.paint_lines(TextPaintPass::Background, window, cx)?;

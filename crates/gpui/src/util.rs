@@ -141,6 +141,12 @@ pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
     round_half_toward_zero(logical * scale_factor)
 }
 
+/// A length in device pixels as CSS lays it out: Blink's LayoutUnit, 1/64 px, truncated.
+#[inline]
+pub(crate) fn to_layout_unit(logical: f32, scale_factor: f32) -> f32 {
+    (logical * scale_factor * 64.0).trunc() / 64.0
+}
+
 #[inline]
 pub(crate) fn round_stroke_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
     if logical == 0.0 {

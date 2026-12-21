@@ -984,7 +984,7 @@ impl Style {
                             self.border_style,
                         ))
                     },
-                    |window| continuation(window, cx),
+                    |window| window.paint_text_clip(|window| continuation(window, cx)),
                 );
             }
             _ => continuation(window, cx),

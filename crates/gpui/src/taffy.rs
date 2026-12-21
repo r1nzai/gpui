@@ -1,7 +1,9 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
     Point, Size, Style, Window, size,
-    util::{round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel},
+    util::{
+        round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel, to_layout_unit,
+    },
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
@@ -750,7 +752,7 @@ impl From<LayoutId> for NodeId {
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
     Size {
         width: (size.width.0.max(0.0) * scale_factor * 64.0).ceil() / 64.0,
-        height: size.height.0.max(0.0),
+        height: to_layout_unit(size.height.0.max(0.0), scale_factor),
     }
 }
 
@@ -925,7 +927,7 @@ impl LayoutStyle {
 
 impl ToTaffy<f32> for AbsoluteLength {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        round_to_device_pixel(self.to_pixels(rem_size).0, scale_factor)
+        to_layout_unit(self.to_pixels(rem_size).0, scale_factor)
     }
 }
 
