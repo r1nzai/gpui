@@ -105,6 +105,14 @@ pub struct SvgRenderer {
 /// scales should retain this value to avoid re-paying the parse cost.
 pub struct ParsedSvg(usvg::Tree);
 
+impl ParsedSvg {
+    /// Its own size: its width and height, or its viewBox's.
+    pub fn size(&self) -> Size<f32> {
+        let size = self.0.size();
+        Size::new(size.width(), size.height())
+    }
+}
+
 /// The font of an SVG `<text>` element, as the values of its presentation attributes.
 #[derive(Clone, Copy, Debug)]
 pub struct SvgTextFont<'a> {

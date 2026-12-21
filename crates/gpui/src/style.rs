@@ -750,7 +750,12 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
-        let Some(layer) = &self.layer else {
+        // As in browsers, group effects that change nothing draw no layer.
+        let Some(layer) = self
+            .layer
+            .as_ref()
+            .filter(|layer| **layer != LayerStyle::default())
+        else {
             self.paint_box(bounds, window, cx, continuation);
             return;
         };

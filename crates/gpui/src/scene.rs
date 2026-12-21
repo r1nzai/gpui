@@ -176,7 +176,10 @@ impl Scene {
             let shadowed = bounds + shadow.offset;
             bounds = bounds.union(&shadowed.dilate(reach));
         }
-        let bounds = bounds.intersect(&layer.layer_mask.bounds);
+        // A transparent texel round the content, for a scaled layer's edge to fade into.
+        let bounds = bounds
+            .dilate(ScaledPixels(1.))
+            .intersect(&layer.layer_mask.bounds);
         let origin = bounds.origin.map(|x| ScaledPixels(x.0.floor()));
         let corner = bounds.bottom_right().map(|x| ScaledPixels(x.0.ceil()));
         layer.bounds = Bounds::from_corners(origin, corner);

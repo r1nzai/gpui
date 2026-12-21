@@ -546,6 +546,57 @@ mod easing {
         delta
     }
 
+    /// CSS's `cubic-bezier(x1, y1, x2, y2)`: the curve from (0, 0) to (1, 1) through those
+    /// control points, read as progress `y` at time `x`.
+    pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32 + Copy {
+        // Each axis as a polynomial a·t³ + b·t² + c·t.
+        let coefficients = |p1: f32, p2: f32| {
+            let c = 3.0 * p1;
+            let b = 3.0 * (p2 - p1) - c;
+            (1.0 - c - b, b, c)
+        };
+        let (ax, bx, cx) = coefficients(x1, x2);
+        let (ay, by, cy) = coefficients(y1, y2);
+        let x_at = move |t: f32| ((ax * t + bx) * t + cx) * t;
+        move |delta| {
+            if delta <= 0.0 || delta >= 1.0 {
+                return delta.clamp(0.0, 1.0);
+            }
+            // Newton's method, then bisection where the slope is too flat for it.
+            let mut t = delta;
+            let mut solved = false;
+            for _ in 0..8 {
+                let error = x_at(t) - delta;
+                if error.abs() < 1e-6 {
+                    solved = true;
+                    break;
+                }
+                let slope = (3.0 * ax * t + 2.0 * bx) * t + cx;
+                if slope.abs() < 1e-6 {
+                    break;
+                }
+                t -= error / slope;
+            }
+            if !solved {
+                let (mut low, mut high) = (0.0, 1.0);
+                t = delta;
+                for _ in 0..32 {
+                    let x = x_at(t);
+                    if (x - delta).abs() < 1e-6 {
+                        break;
+                    }
+                    if x < delta {
+                        low = t;
+                    } else {
+                        high = t;
+                    }
+                    t = (low + high) / 2.0;
+                }
+            }
+            ((ay * t + by) * t + cy) * t
+        }
+    }
+
     /// The quadratic easing function, delta * delta
     pub fn quadratic(delta: f32) -> f32 {
         delta * delta
@@ -605,6 +656,19 @@ mod easing {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cubic_bezier_matches_css() {
+        let ease = super::cubic_bezier(0.25, 0.1, 0.25, 1.0);
+        // Chrome's value for CSS's `ease` halfway.
+        assert!((ease(0.5) - 0.8024).abs() < 1e-3);
+        assert_eq!(ease(0.0), 0.0);
+        assert_eq!(ease(1.0), 1.0);
+        let linear = super::cubic_bezier(0.0, 0.0, 1.0, 1.0);
+        assert!((linear(0.3) - 0.3).abs() < 1e-4);
+        let overshoot = super::cubic_bezier(0.24, 1.34, 0.38, 1.0);
+        assert!((1..100).any(|i| overshoot(i as f32 / 100.0) > 1.0));
+    }
+
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     use crate::{
