@@ -3484,12 +3484,13 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
+        assert_eq!(std::mem::size_of::<Quad>(), 56 * 4);
         assert_eq!(std::mem::size_of::<Shadow>(), 32 * 4);
         assert_eq!(std::mem::size_of::<gpui::Backdrop>(), 16 * 4);
+        assert_eq!(std::mem::size_of::<BlurPass>(), 8 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
-        assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<PathPaint>(), 44 * 4);
         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
@@ -3597,6 +3598,24 @@ mod tests {
                 19.0_f32.to_bits(),
                 20.0_f32.to_bits(),
                 21.0_f32.to_bits(),
+                // The unused stops repeat the last.
+                17.0_f32.to_bits(),
+                18.0_f32.to_bits(),
+                19.0_f32.to_bits(),
+                20.0_f32.to_bits(),
+                21.0_f32.to_bits(),
+                17.0_f32.to_bits(),
+                18.0_f32.to_bits(),
+                19.0_f32.to_bits(),
+                20.0_f32.to_bits(),
+                21.0_f32.to_bits(),
+                // No radial geometry.
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
                 0,
                 22.0_f32.to_bits(),
                 23.0_f32.to_bits(),

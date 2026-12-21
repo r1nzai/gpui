@@ -1,3 +1,4 @@
+use crate::{Pixels, Point, point, px};
 use anyhow::{Context as _, bail};
 use schemars::{JsonSchema, json_schema};
 use serde::{
@@ -747,6 +748,7 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    RadialGradient = 4,
 }
 
 /// A color space for color interpolation.
@@ -773,7 +775,13 @@ impl Display for ColorSpace {
     }
 }
 
-/// A background color, which can be either a solid color or a linear gradient.
+/// The most colour stops a gradient holds.
+pub const MAX_GRADIENT_STOPS: usize = 4;
+
+/// A background: a solid color, a linear or radial gradient, or a pattern.
+///
+/// Like CSS's, a gradient is laid out on the padding box and repeats under the border, and its
+/// stops are interpolated with premultiplied alpha.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct Background {
@@ -781,9 +789,85 @@ pub struct Background {
     pub(crate) color_space: ColorSpace,
     pub(crate) solid: Hsla,
     pub(crate) gradient_angle_or_pattern_height: f32,
-    pub(crate) colors: [LinearColorStop; 2],
-    /// Padding for alignment for repr(C) layout.
-    pad: u32,
+    /// Stops past the last one given repeat it, so every slot is in use.
+    pub(crate) colors: [LinearColorStop; MAX_GRADIENT_STOPS],
+    pub(crate) radial: RadialGeometry,
+}
+
+/// Where a radial gradient sits and how far it reaches, as the shaders read it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[repr(C)]
+pub(crate) struct RadialGeometry {
+    center_x_fraction: f32,
+    center_y_fraction: f32,
+    center_x: f32,
+    center_y: f32,
+    radius_x: f32,
+    radius_y: f32,
+    /// The extent (0 for the radii, else 1 + `RadialExtent`), plus 8 for a circle.
+    shape: u32,
+}
+
+/// How far a radial gradient reaches when its box sizes it, as CSS's extent keywords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadialExtent {
+    /// To the side nearest the center.
+    ClosestSide,
+    /// Through the corner nearest the center.
+    ClosestCorner,
+    /// To the side farthest from the center.
+    FarthestSide,
+    /// Through the corner farthest from the center: CSS's default.
+    FarthestCorner,
+}
+
+/// A radial gradient's ending shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RadialShape {
+    /// A circle of this radius.
+    Circle(Pixels),
+    /// An ellipse with these horizontal and vertical radii.
+    Ellipse(Pixels, Pixels),
+    /// A circle sized by the box.
+    CircleTo(RadialExtent),
+    /// An ellipse sized by the box.
+    EllipseTo(RadialExtent),
+}
+
+/// A point in a background's box: a fraction of its size, then an offset, as CSS's
+/// `calc(40% + 12px)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientPosition {
+    /// The fraction of the box's width and height.
+    pub fraction: Point<f32>,
+    /// Added to the fraction.
+    pub offset: Point<Pixels>,
+}
+
+impl GradientPosition {
+    /// The point at these fractions of the box.
+    pub fn fraction(x: f32, y: f32) -> Self {
+        Self {
+            fraction: point(x, y),
+            offset: point(px(0.), px(0.)),
+        }
+    }
+
+    /// The point this far from the box's top left.
+    pub fn offset(x: Pixels, y: Pixels) -> Self {
+        Self {
+            fraction: point(0., 0.),
+            offset: point(x, y),
+        }
+    }
+
+    /// Moves the point by `x` and `y`.
+    pub fn plus(self, x: Pixels, y: Pixels) -> Self {
+        Self {
+            offset: point(self.offset.x + x, self.offset.y + y),
+            ..self
+        }
+    }
 }
 
 impl std::fmt::Debug for Background {
@@ -792,9 +876,12 @@ impl std::fmt::Debug for Background {
             BackgroundTag::Solid => write!(f, "Solid({:?})", self.solid),
             BackgroundTag::LinearGradient => write!(
                 f,
-                "LinearGradient({}, {:?}, {:?})",
-                self.gradient_angle_or_pattern_height, self.colors[0], self.colors[1]
+                "LinearGradient({}, {:?})",
+                self.gradient_angle_or_pattern_height, self.colors
             ),
+            BackgroundTag::RadialGradient => {
+                write!(f, "RadialGradient({:?}, {:?})", self.radial, self.colors)
+            }
             BackgroundTag::PatternSlash => write!(
                 f,
                 "PatternSlash({:?}, {})",
@@ -817,8 +904,8 @@ impl Default for Background {
             solid: Hsla::default(),
             color_space: ColorSpace::default(),
             gradient_angle_or_pattern_height: 0.0,
-            colors: [LinearColorStop::default(), LinearColorStop::default()],
-            pad: 0,
+            colors: [LinearColorStop::default(); MAX_GRADIENT_STOPS],
+            radial: RadialGeometry::default(),
         }
     }
 }
@@ -867,12 +954,71 @@ pub fn linear_gradient(
     from: impl Into<LinearColorStop>,
     to: impl Into<LinearColorStop>,
 ) -> Background {
+    linear_gradient_stops(angle, &[from.into(), to.into()])
+}
+
+/// Creates a linear gradient through up to [`MAX_GRADIENT_STOPS`] stops, at `angle` degrees as
+/// in [`linear_gradient`].
+pub fn linear_gradient_stops(angle: f32, stops: &[LinearColorStop]) -> Background {
     Background {
         tag: BackgroundTag::LinearGradient,
         gradient_angle_or_pattern_height: angle,
-        colors: [from.into(), to.into()],
+        colors: gradient_stops(stops),
         ..Default::default()
     }
+}
+
+/// Creates a radial gradient: `shape` centered `at` a point of the box, through up to
+/// [`MAX_GRADIENT_STOPS`] stops, where 0 is the center and 1 the ending shape.
+///
+/// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/radial-gradient>
+pub fn radial_gradient(
+    shape: RadialShape,
+    at: GradientPosition,
+    stops: &[LinearColorStop],
+) -> Background {
+    const CIRCLE: u32 = 8;
+    let extent = |extent: RadialExtent| extent as u32 + 1;
+    let (radius_x, radius_y, shape) = match shape {
+        RadialShape::Circle(radius) => (radius.0, radius.0, CIRCLE),
+        RadialShape::Ellipse(x, y) => (x.0, y.0, 0),
+        RadialShape::CircleTo(to) => (0., 0., CIRCLE | extent(to)),
+        RadialShape::EllipseTo(to) => (0., 0., extent(to)),
+    };
+    Background {
+        tag: BackgroundTag::RadialGradient,
+        colors: gradient_stops(stops),
+        radial: RadialGeometry {
+            center_x_fraction: at.fraction.x,
+            center_y_fraction: at.fraction.y,
+            center_x: at.offset.x.0,
+            center_y: at.offset.y.0,
+            radius_x,
+            radius_y,
+            shape,
+        },
+        ..Default::default()
+    }
+}
+
+// As in CSS, a stop placed before an earlier one moves up to it.
+fn gradient_stops(stops: &[LinearColorStop]) -> [LinearColorStop; MAX_GRADIENT_STOPS] {
+    assert!(
+        (1..=MAX_GRADIENT_STOPS).contains(&stops.len()),
+        "a gradient takes 1 to {MAX_GRADIENT_STOPS} colour stops, not {}",
+        stops.len()
+    );
+    let mut placed = [stops[stops.len() - 1]; MAX_GRADIENT_STOPS];
+    let mut floor = f32::MIN;
+    for (index, slot) in placed.iter_mut().enumerate() {
+        let stop = stops.get(index).unwrap_or(&stops[stops.len() - 1]);
+        floor = floor.max(stop.percentage);
+        *slot = LinearColorStop {
+            color: stop.color,
+            percentage: floor,
+        };
+    }
+    placed
 }
 
 /// A color stop in a linear gradient.
@@ -929,10 +1075,18 @@ impl Background {
     pub fn opacity(&self, factor: f32) -> Self {
         let mut background = *self;
         background.solid = background.solid.opacity(factor);
-        background.colors = [
-            self.colors[0].opacity(factor),
-            self.colors[1].opacity(factor),
-        ];
+        background.colors = self.colors.map(|stop| stop.opacity(factor));
+        background
+    }
+
+    /// The background with its lengths in device pixels.
+    pub(crate) fn scale(&self, factor: f32) -> Self {
+        let mut background = *self;
+        let radial = &mut background.radial;
+        radial.center_x *= factor;
+        radial.center_y *= factor;
+        radial.radius_x *= factor;
+        radial.radius_y *= factor;
         background
     }
 
@@ -940,7 +1094,9 @@ impl Background {
     pub fn is_transparent(&self) -> bool {
         match self.tag {
             BackgroundTag::Solid => self.solid.is_transparent(),
-            BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
+            BackgroundTag::LinearGradient | BackgroundTag::RadialGradient => {
+                self.colors.iter().all(|c| c.color.is_transparent())
+            }
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
         }
@@ -1026,6 +1182,23 @@ mod tests {
         assert!(!background.is_transparent());
         background.solid = hsla(0.0, 0.0, 0.0, 0.0);
         assert!(background.is_transparent());
+    }
+
+    #[test]
+    fn gradient_stops_move_up_to_earlier_ones_and_fill_with_the_last() {
+        let red = hsla(0.0, 1.0, 0.5, 1.0);
+        let blue = hsla(0.66, 1.0, 0.5, 1.0);
+        let background = radial_gradient(
+            RadialShape::Circle(px(10.0)),
+            GradientPosition::fraction(0.5, 0.5),
+            &[linear_color_stop(red, 0.6), linear_color_stop(blue, 0.2)],
+        );
+        assert_eq!(background.tag, BackgroundTag::RadialGradient);
+        assert_eq!(
+            background.colors.map(|stop| (stop.color, stop.percentage)),
+            [(red, 0.6), (blue, 0.6), (blue, 0.6), (blue, 0.6)]
+        );
+        assert_eq!(background.scale(2.0).radial.radius_x, 20.0);
     }
 
     #[test]

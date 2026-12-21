@@ -45,6 +45,8 @@ float radians(float degrees);
 struct PreparedBackground {
   float4 color0 [[flat]];
   float4 color1 [[flat]];
+  float4 color2 [[flat]];
+  float4 color3 [[flat]];
   uint tag [[flat]];
 };
 
@@ -1249,15 +1251,21 @@ PreparedBackground prepare_background(Background background) {
   PreparedBackground prepared;
   prepared.tag = background.tag;
   prepared.color1 = float4(0.0);
+  prepared.color2 = float4(0.0);
+  prepared.color3 = float4(0.0);
 
-  if (background.tag == 1u) {
+  if (background.tag == 1u || background.tag == 4u) {
     prepared.color0 = hsla_to_rgba(background.colors[0].color);
     prepared.color1 = hsla_to_rgba(background.colors[1].color);
-    // Interpolating in Oklab means converting the endpoints once rather
-    // than at every stop evaluation.
+    prepared.color2 = hsla_to_rgba(background.colors[2].color);
+    prepared.color3 = hsla_to_rgba(background.colors[3].color);
+    // Interpolating in Oklab means converting the stops once rather
+    // than at every pixel.
     if (background.color_space == 1u) {
       prepared.color0 = srgb_to_oklab(prepared.color0);
       prepared.color1 = srgb_to_oklab(prepared.color1);
+      prepared.color2 = srgb_to_oklab(prepared.color2);
+      prepared.color3 = srgb_to_oklab(prepared.color3);
     }
   } else {
     prepared.color0 = hsla_to_rgba(background.solid);
@@ -1275,6 +1283,60 @@ float dither_offset(float2 position) {
   return (float(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+// Where `position` falls along a gradient: 0 at its start (or center), 1 at its end.
+float gradient_position(Background background, float2 origin, float2 size, float2 position) {
+  if (background.tag == 1u) {
+    float angle = background.gradient_angle_or_pattern_height * (M_PI_F / 180.0);
+    float2 direction = float2(sin(angle), -cos(angle));
+    // CSS's gradient line: just long enough for its ends to reach the corners.
+    float line_length = abs(size.x * direction.x) + abs(size.y * direction.y);
+    float2 center = origin + size * 0.5;
+    return line_length > 0.0 ? dot(position - center, direction) / line_length + 0.5 : 0.0;
+  }
+
+  RadialGeometry radial = background.radial;
+  float2 center = origin + size * float2(radial.center_x_fraction, radial.center_y_fraction) +
+                  float2(radial.center_x, radial.center_y);
+  float2 radii = float2(radial.radius_x, radial.radius_y);
+  uint extent = radial.shape & 7u;
+  if (extent != 0u) {
+    float2 to_start = abs(center - origin);
+    float2 to_end = abs(origin + size - center);
+    float2 sides = extent <= 2u ? min(to_start, to_end) : max(to_start, to_end);
+    bool to_corner = extent == 2u || extent == 4u;
+    if ((radial.shape & 8u) != 0u) {
+      float radius = to_corner ? length(sides)
+                     : extent == 1u ? min(sides.x, sides.y)
+                                    : max(sides.x, sides.y);
+      radii = float2(radius);
+    } else {
+      // An ellipse through a corner keeps the sides' aspect ratio.
+      radii = to_corner ? sides * sqrt(2.0) : sides;
+    }
+  }
+  return length((position - center) / max(radii, float2(1e-6)));
+}
+
+float4 premultiply(float4 color) {
+  return float4(color.rgb * color.a, color.a);
+}
+
+// The color at `t` along the stops, interpolated with premultiplied alpha as CSS does.
+float4 gradient_color(PreparedBackground prepared, Background background, float t) {
+  float4 stops[4] = {prepared.color0, prepared.color1, prepared.color2, prepared.color3};
+  float4 color = premultiply(stops[0]);
+  for (uint i = 1u; i < 4u; i++) {
+    float start = background.colors[i - 1u].percentage;
+    float end = background.colors[i].percentage;
+    float amount = end > start ? saturate((t - start) / (end - start)) : (t >= end ? 1.0 : 0.0);
+    color = mix(color, premultiply(stops[i]), amount);
+  }
+  if (color.a > 0.0) {
+    color.rgb /= color.a;
+  }
+  return color;
+}
+
 float4 background_color(PreparedBackground prepared, Background background,
                         Bounds_ScaledPixels bounds, float2 position) {
   float4 color = prepared.color0;
@@ -1286,39 +1348,10 @@ float4 background_color(PreparedBackground prepared, Background background,
   float2 size = float2(bounds.size.width, bounds.size.height);
 
   switch (prepared.tag) {
-    case 1: {
-      // -90 degrees to match the CSS gradient angle.
-      float radians = (fmod(background.gradient_angle_or_pattern_height, 360.0) - 90.0) *
-                      (M_PI_F / 180.0);
-      float2 direction = float2(cos(radians), sin(radians));
-
-      // Expand the short side to be the same as the long side
-      if (size.x > size.y) {
-        direction.y *= size.y / size.x;
-      } else {
-        direction.x *= size.x / size.y;
-      }
-
-      float extent = abs(direction.x) > abs(direction.y) ? size.x : size.y;
-      float direction_length = length(direction);
-      float span = background.colors[1].percentage - background.colors[0].percentage;
-      // The half-extent term is exactly half of `extent`, so the
-      // position-independent part reduces to this.
-      float offset = 0.5 - background.colors[0].percentage;
-
-      // t = dot(position - center, gradient.xy) + gradient.z
-      float3 gradient = float3(0.0);
-      if (direction_length != 0.0 && extent != 0.0) {
-        if (span == 0.0) {
-          const float STEP = 1e30;
-          gradient = float3(direction / (direction_length * extent) * STEP, offset * STEP);
-        } else {
-          gradient = float3(direction / (direction_length * extent * span), offset / span);
-        }
-      }
-      float2 center = origin + size * 0.5;
-      float t = saturate(dot(position - center, gradient.xy) + gradient.z);
-      color = mix(prepared.color0, prepared.color1, t);
+    case 1:
+    case 4: {
+      color = gradient_color(prepared, background,
+                             gradient_position(background, origin, size, position));
       if (background.color_space == 1u) {
         color = oklab_to_srgb(color);
       }
