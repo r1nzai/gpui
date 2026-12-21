@@ -6417,6 +6417,7 @@ impl Window {
             + self.element_offset()
     }
 
+    /// The bounds the layout gave `layout_id`, in window coordinates. Only during prepaint.
     pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
         self.invalidator.debug_assert_prepaint();
 
