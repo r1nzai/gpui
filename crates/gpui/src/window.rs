@@ -6412,6 +6412,12 @@ impl Window {
         self.layout_engine = Some(layout_engine);
     }
 
+    /// The bounds of the element being prepainted as laid out, before they snapped to device
+    /// pixels. An element that paints text of its own starts it at their left, as CSS does.
+    pub fn unsnapped_bounds(&self) -> Bounds<Pixels> {
+        self.unsnapped_bounds
+    }
+
     /// Where layout put the element, before its edges snap to device pixels: CSS paints text
     /// there, where boxes snap.
     pub(crate) fn layout_bounds_unsnapped(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
@@ -7438,6 +7444,23 @@ impl Window {
 
         if let Some(keystroke) = recognized_keystroke {
             self.dispatch_keystroke_observers(keystroke, input_preference, None, context_stack, cx);
+        }
+
+        if cx.tab_moves_focus
+            && let Some(event) = event.downcast_ref::<KeyDownEvent>()
+            && event.keystroke.key == "tab"
+            && !self.default_prevented()
+        {
+            let keys = event.keystroke.modifiers;
+            if !(keys.control || keys.alt || keys.platform || keys.function) {
+                if keys.shift {
+                    self.focus_prev(cx);
+                } else {
+                    self.focus_next(cx);
+                }
+                // It has acted: it doesn't type a tab too.
+                cx.propagate_event = false;
+            }
         }
     }
 

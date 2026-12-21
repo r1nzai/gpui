@@ -1058,6 +1058,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    pub(crate) tab_moves_focus: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1177,6 +1178,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                tab_moves_focus: false,
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,
@@ -1511,6 +1513,12 @@ impl App {
     /// See [`App::set_cursor_hide_mode`].
     pub fn is_cursor_visible(&self) -> bool {
         self.platform.is_cursor_visible()
+    }
+
+    /// Makes Tab and Shift+Tab move the focus to the next and previous tab stop when nothing
+    /// handles the key, as a browser does.
+    pub fn set_tab_moves_focus(&mut self, moves: bool) {
+        self.tab_moves_focus = moves;
     }
 
     /// Returns whether non-essential animations (e.g. loading spinners) should
