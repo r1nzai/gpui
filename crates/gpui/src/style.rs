@@ -967,6 +967,20 @@ impl Style {
         };
         window.paint_inset_shadows(padding_box, padding_radii, &self.box_shadow);
 
+        // As in CSS, the border goes over the background and inset shadows, under the content.
+        if self.is_border_visible() && !background_in_border {
+            let mut background = self.border_color.unwrap_or_default();
+            background.a = 0.;
+            window.paint_quad(quad(
+                bounds,
+                corner_radii,
+                background,
+                border_widths,
+                self.border_color.unwrap_or_default(),
+                self.border_style,
+            ));
+        }
+
         match background_color {
             Some(background)
                 if self.background_clip == BackgroundClip::Text && !background.is_transparent() =>
@@ -988,19 +1002,6 @@ impl Style {
                 );
             }
             _ => continuation(window, cx),
-        }
-
-        if self.is_border_visible() && !background_in_border {
-            let mut background = self.border_color.unwrap_or_default();
-            background.a = 0.;
-            window.paint_quad(quad(
-                bounds,
-                corner_radii,
-                background,
-                border_widths,
-                self.border_color.unwrap_or_default(),
-                self.border_style,
-            ));
         }
 
         #[cfg(debug_assertions)]

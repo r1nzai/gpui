@@ -6035,6 +6035,39 @@ mod tests {
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
     }
+
+    struct BorderUnderChildView;
+
+    impl Render for BorderUnderChildView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size(px(20.))
+                .border_1()
+                .border_color(crate::red())
+                .child(div().size(px(20.)).bg(crate::blue()))
+        }
+    }
+
+    #[gpui::test]
+    fn borders_paint_under_children_as_in_css(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| BorderUnderChildView);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                // Drawn in order, the same order keeping the order they were painted in.
+                let quads = &window.rendered_frame.scene.quads;
+                let border = quads
+                    .iter()
+                    .rposition(|q| q.border_color == crate::red())
+                    .expect("the border is painted");
+                let child = quads
+                    .iter()
+                    .position(|q| q.background == crate::blue().into())
+                    .expect("the child is painted");
+                assert!(border < child);
+            })
+            .unwrap();
+    }
 }
 
 /// How an element eases into the style a state change gives it.
