@@ -675,6 +675,91 @@ impl Hash for HighlightStyle {
 }
 
 impl Style {
+    /// Whether this and `other` differ in what a transition animates: colors, shadows,
+    /// opacity and layer effects.
+    pub(crate) fn transitions_to(&self, other: &Style) -> bool {
+        self.background != other.background
+            || self.border_color != other.border_color
+            || self.text.color != other.text.color
+            || self.box_shadow != other.box_shadow
+            || self.opacity != other.opacity
+            || self.layer != other.layer
+    }
+
+    /// This style, but with what transitions `t` of the way from `from`, as CSS transitions
+    /// them: colors mix in Oklab, shadow lists pad the shorter with clear shadows, and
+    /// everything else is this style's.
+    pub(crate) fn transitioned_from(&self, from: &Style, t: f32) -> Style {
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        let mut out = self.clone();
+        let clear = Fill::Color(crate::solid_background(transparent_black()));
+        out.background = match (&from.background, &self.background) {
+            (None, None) => None,
+            (from, to) => {
+                let Fill::Color(from) = from.as_ref().unwrap_or(&clear);
+                let Fill::Color(to) = to.as_ref().unwrap_or(&clear);
+                Some(Fill::Color(to.transitioned_from(from, t)))
+            }
+        };
+        if from.border_color.is_some() || self.border_color.is_some() {
+            out.border_color = Some(
+                from.border_color
+                    .unwrap_or_default()
+                    .mix_oklab(self.border_color.unwrap_or_default(), t),
+            );
+        }
+        if let (Some(from), Some(to)) = (from.text.color, self.text.color) {
+            out.text.color = Some(from.mix_oklab(to, t));
+        }
+        let shadows = from.box_shadow.len().max(self.box_shadow.len());
+        out.box_shadow = (0..shadows)
+            .map(|i| {
+                let (a, b) = (from.box_shadow.get(i), self.box_shadow.get(i));
+                let clear = |other: &BoxShadow| BoxShadow {
+                    color: transparent_black(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(0.),
+                    inset: other.inset,
+                };
+                let a = a.cloned().unwrap_or_else(|| clear(b.unwrap()));
+                let b = b.cloned().unwrap_or_else(|| clear(&a));
+                if a.inset != b.inset {
+                    return b;
+                }
+                BoxShadow {
+                    color: a.color.mix_oklab(b.color, t),
+                    offset: point(
+                        px(lerp(a.offset.x.0, b.offset.x.0)),
+                        px(lerp(a.offset.y.0, b.offset.y.0)),
+                    ),
+                    blur_radius: px(lerp(a.blur_radius.0, b.blur_radius.0)),
+                    spread_radius: px(lerp(a.spread_radius.0, b.spread_radius.0)),
+                    inset: b.inset,
+                }
+            })
+            .collect();
+        if from.opacity.is_some() || self.opacity.is_some() {
+            out.opacity = Some(lerp(from.opacity.unwrap_or(1.), self.opacity.unwrap_or(1.)));
+        }
+        if from.layer.is_some() || self.layer.is_some() {
+            let (a, b) = (
+                from.layer.clone().unwrap_or_default(),
+                self.layer.clone().unwrap_or_default(),
+            );
+            out.layer = Some(LayerStyle {
+                opacity: lerp(a.opacity, b.opacity),
+                scale: lerp(a.scale, b.scale),
+                translate: point(
+                    px(lerp(a.translate.x.0, b.translate.x.0)),
+                    px(lerp(a.translate.y.0, b.translate.y.0)),
+                ),
+                mask: b.mask,
+            });
+        }
+        out
+    }
+
     /// Returns true if the style is visible and the background is opaque.
     pub fn has_opaque_background(&self) -> bool {
         self.background
@@ -1500,6 +1585,25 @@ mod tests {
     use crate::{blue, green, px, red, yellow};
 
     use super::*;
+
+    #[test]
+    fn transitions_pad_shadows_and_ease_opacity() {
+        let from = Style::default();
+        let mut to = Style::default();
+        to.opacity = Some(0.5);
+        to.box_shadow = vec![BoxShadow {
+            color: black(),
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(8.),
+            spread_radius: px(0.),
+            inset: false,
+        }];
+        assert!(from.transitions_to(&to));
+        let mid = to.transitioned_from(&from, 0.5);
+        assert_eq!(mid.opacity, Some(0.75));
+        assert_eq!(mid.box_shadow[0].blur_radius, px(4.));
+        assert!((mid.box_shadow[0].color.a - 0.5).abs() < 1e-6);
+    }
 
     #[test]
     fn test_basic_highlight_style_combination() {

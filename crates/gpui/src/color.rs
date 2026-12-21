@@ -527,6 +527,19 @@ impl Hsla {
         self.into()
     }
 
+    /// The color `t` of the way to `other`, mixed in Oklab with premultiplied alpha, as CSS
+    /// transitions and `color-mix()` mix colors.
+    pub fn mix_oklab(self, other: Hsla, t: f32) -> Hsla {
+        let ([l0, a0, b0], alpha0) = to_oklab(self);
+        let ([l1, a1, b1], alpha1) = to_oklab(other);
+        let alpha = alpha0 + (alpha1 - alpha0) * t;
+        if alpha <= 0. {
+            return transparent_black();
+        }
+        let mix = |x: f32, y: f32| (x * alpha0 + (y * alpha1 - x * alpha0) * t) / alpha;
+        from_oklab([mix(l0, l1), mix(a0, a1), mix(b0, b1)], alpha)
+    }
+
     /// The color red
     pub const fn red() -> Self {
         red()
@@ -1162,6 +1175,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mix_oklab_matches_css_color_mix() {
+        let grey = black().mix_oklab(white(), 0.5).to_rgb();
+        assert!((grey.r * 255. - 99.).abs() < 0.6, "{grey:?}");
+        let half_clear = Hsla::red().mix_oklab(transparent_black(), 0.5).to_rgb();
+        assert!((half_clear.r - 1.).abs() < 0.01 && (half_clear.a - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
     fn test_deserialize_three_value_hex_to_rgba() {
         let actual: Rgba = serde_json::from_value(json!("#f09")).unwrap();
 
@@ -1271,5 +1292,83 @@ mod tests {
         };
         assert!((color.opacity(0.5).a - 0.4).abs() < 1e-6);
         assert_eq!(color.opacity(2.0).a, 0.8);
+    }
+}
+
+fn to_oklab(color: Hsla) -> ([f32; 3], f32) {
+    let rgba = color.to_rgb();
+    let linear = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = (linear(rgba.r), linear(rgba.g), linear(rgba.b));
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    (
+        [
+            0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+            1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+            0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+        ],
+        rgba.a,
+    )
+}
+
+fn from_oklab([l, a, b]: [f32; 3], alpha: f32) -> Hsla {
+    let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+    let encode = |c: f32| {
+        let c = c.clamp(0., 1.);
+        if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1. / 2.4) - 0.055
+        }
+    };
+    Rgba {
+        r: encode(4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_94 * s_),
+        g: encode(-1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_38 * s_),
+        b: encode(-0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_),
+        a: alpha.clamp(0., 1.),
+    }
+    .into()
+}
+
+impl Background {
+    /// The background `t` of the way from `from` to this one, as CSS transitions a
+    /// background: colors and stops of the same kind of fill mix, other changes are immediate.
+    pub(crate) fn transitioned_from(&self, from: &Background, t: f32) -> Background {
+        if from.tag != self.tag || from.color_space != self.color_space {
+            return *self;
+        }
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        let mut out = *self;
+        out.solid = from.solid.mix_oklab(self.solid, t);
+        out.gradient_angle_or_pattern_height = lerp(
+            from.gradient_angle_or_pattern_height,
+            self.gradient_angle_or_pattern_height,
+        );
+        for (stop, from_stop) in out.colors.iter_mut().zip(from.colors.iter()) {
+            stop.color = from_stop.color.mix_oklab(stop.color, t);
+            stop.percentage = lerp(from_stop.percentage, stop.percentage);
+        }
+        if from.radial.shape == self.radial.shape {
+            let (a, b) = (&from.radial, &self.radial);
+            out.radial = RadialGeometry {
+                center_x_fraction: lerp(a.center_x_fraction, b.center_x_fraction),
+                center_y_fraction: lerp(a.center_y_fraction, b.center_y_fraction),
+                center_x: lerp(a.center_x, b.center_x),
+                center_y: lerp(a.center_y, b.center_y),
+                radius_x: lerp(a.radius_x, b.radius_x),
+                radius_y: lerp(a.radius_y, b.radius_y),
+                shape: b.shape,
+            };
+        }
+        out
     }
 }

@@ -26,6 +26,7 @@ use crate::{
     Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
     TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
+use gpui_scheduler::Instant;
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -1350,6 +1351,17 @@ pub trait InteractiveElement: Sized {
 /// A trait for elements that want to use the standard GPUI interactivity features
 /// that require state.
 pub trait StatefulInteractiveElement: InteractiveElement {
+    /// Eases colors, shadows, opacity and layer effects into the style each state change
+    /// (hover, focus, press…) gives, over `duration` along `easing`, as a CSS `transition`
+    /// does. The first frame shows its style at once.
+    fn transition(mut self, duration: Duration, easing: impl Fn(f32) -> f32 + 'static) -> Self {
+        self.interactivity().transition = Some(Transition {
+            duration,
+            easing: Rc::new(easing),
+        });
+        self
+    }
+
     /// Set the accessible role for this element.
     ///
     /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
@@ -2247,6 +2259,7 @@ pub struct Interactivity {
     pub(crate) group_hover_style: Option<GroupStyle>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
     pub(crate) group_active_style: Option<GroupStyle>,
+    pub(crate) transition: Option<Transition>,
     pub(crate) drag_over_styles: Vec<(
         TypeId,
         Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
@@ -3646,6 +3659,11 @@ impl Interactivity {
             {
                 style.refine(active_style)
             }
+            drop(clicked_state);
+            if let Some(transition) = self.transition.as_ref() {
+                let now = cx.background_executor().now();
+                style = transition.apply(style, &mut element_state.transition, now, window);
+            }
         }
 
         style
@@ -3732,6 +3750,7 @@ impl Interactivity {
 #[derive(Default)]
 pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
+    pub(crate) transition: Option<TransitionState>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
@@ -6015,5 +6034,55 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+}
+
+/// How an element eases into the style a state change gives it.
+#[derive(Clone)]
+pub(crate) struct Transition {
+    duration: Duration,
+    easing: Rc<dyn Fn(f32) -> f32>,
+}
+
+/// A transition under way: from the style shown when the target last changed, to the target.
+pub(crate) struct TransitionState {
+    from: Style,
+    to: Style,
+    started: Instant,
+}
+
+impl Transition {
+    fn progress(&self, started: Instant, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(started).as_secs_f32();
+        (elapsed / self.duration.as_secs_f32().max(f32::EPSILON)).min(1.)
+    }
+
+    fn apply(
+        &self,
+        target: Style,
+        state: &mut Option<TransitionState>,
+        now: Instant,
+        window: &Window,
+    ) -> Style {
+        let Some(state) = state else {
+            *state = Some(TransitionState {
+                from: target.clone(),
+                to: target.clone(),
+                started: now - self.duration,
+            });
+            return target;
+        };
+        if state.to.transitions_to(&target) {
+            let p = self.progress(state.started, now);
+            state.from = state.to.transitioned_from(&state.from, (self.easing)(p));
+            state.started = now;
+        }
+        state.to = target.clone();
+        let p = self.progress(state.started, now);
+        if p >= 1. {
+            return target;
+        }
+        window.request_animation_frame();
+        target.transitioned_from(&state.from, (self.easing)(p))
     }
 }
