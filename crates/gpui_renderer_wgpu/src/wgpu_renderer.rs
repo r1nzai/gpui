@@ -1542,15 +1542,13 @@ impl WgpuRendererCore {
         );
 
         self.layer_textures.clear();
+        // Textures the last frame left unused go before this frame takes indices into the pool.
+        self.layer_pool.retain(|(_, used)| *used);
         for (_, used) in &mut self.layer_pool {
             *used = false;
         }
         self.prepare_layers(scene, size)
-            .and_then(|()| {
-                // Textures no layer used this frame are let go.
-                self.layer_pool.retain(|(_, used)| *used);
-                self.record_frame(scene, target_view, size, clear_color, queries)
-            })
+            .and_then(|()| self.record_frame(scene, target_view, size, clear_color, queries))
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -3659,6 +3657,25 @@ mod tests {
         let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
         assert_pixel(&image, 8, 16, WHITE);
         assert_pixel(&image, 40, 16, [255, 128, 128, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_reuses_layer_textures_of_other_sizes() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        for size in [32.0, 16.0] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::white()));
+            scene.push_effects(layer(1.0, Point::default()));
+            scene.insert_primitive(solid_quad(0.0, 0.0, size, size, gpui::red()));
+            scene.pop_effects();
+            scene.finish();
+
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+            assert_pixel(&image, 4, 4, RED);
+            assert_pixel(&image, 40, 16, WHITE);
+        }
         Ok(())
     }
 

@@ -494,11 +494,12 @@ impl D3D11Renderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         self.layer_textures.clear();
+        // Textures the last frame left unused go before this frame takes indices into the pool.
+        self.layer_pool.retain(|(_, used)| *used);
         for (_, used) in &mut self.layer_pool {
             *used = false;
         }
         let result = self.prepare_layers(scene).and_then(|()| {
-            self.layer_pool.retain(|(_, used)| *used);
             let resources = self.resources.as_ref().context("resources missing")?;
             self.target = Some(DrawTarget {
                 texture: resources
