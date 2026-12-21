@@ -3681,6 +3681,42 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn headless_renderer_clips_a_stroked_path_to_its_mask() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut builder = gpui::PathBuilder::stroke(gpui::px(4.0));
+        for (i, x) in [4.0, 20.0, 36.0, 52.0, 60.0].into_iter().enumerate() {
+            let at = gpui::point(gpui::px(x), gpui::px(16.0));
+            if i == 0 {
+                builder.move_to(at)
+            } else {
+                builder.line_to(at)
+            }
+        }
+        let mask = gpui::ContentMask {
+            bounds: gpui::Bounds::from_corners(
+                gpui::point(gpui::px(2.0), gpui::px(-100.0)),
+                gpui::point(gpui::px(48.0), gpui::px(200.0)),
+            ),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::white()));
+        scene.insert_primitive(gpui::PaintedPath::new(
+            builder.build()?,
+            1.0,
+            mask,
+            gpui::red().into(),
+        ));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+        assert_pixel(&image, 10, 16, RED);
+        assert_pixel(&image, 44, 16, RED);
+        assert_pixel(&image, 56, 16, WHITE);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn headless_renderer_draws_a_layer_shadow_under_it() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let mut scene = Scene::default();
