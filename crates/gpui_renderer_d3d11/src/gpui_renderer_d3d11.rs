@@ -19,9 +19,10 @@ pub use directx_renderer::D3D11Renderer;
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]
 pub struct FontRenderingParams {
-    pub gamma_ratios: [f32; 4],
-    pub grayscale_enhanced_contrast: f32,
-    pub subpixel_enhanced_contrast: f32,
+    /// Skia's text contrast, 0 to 1.
+    pub contrast: f32,
+    /// Skia's text gamma; 0 is the sRGB curve.
+    pub gamma: f32,
     pub is_bgr: bool,
 }
 

@@ -321,19 +321,17 @@ impl D3D11Renderer {
             .expect("devices missing")
             .device_context;
         let FontRenderingParams {
-            gamma_ratios,
-            grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast,
+            contrast,
+            gamma,
             is_bgr,
         } = self.font_rendering_params;
         update_buffer(
             device_context,
             self.globals.global_params_buffer.as_ref().unwrap(),
             &[GlobalParams {
-                gamma_ratios,
                 viewport_size: [resources.viewport.Width, resources.viewport.Height],
-                grayscale_enhanced_contrast,
-                subpixel_enhanced_contrast,
+                text_contrast: contrast,
+                text_gamma: gamma,
                 is_bgr: is_bgr as u32,
                 depth_scale,
                 _pad: [0; 2],
@@ -1621,10 +1619,9 @@ impl DirectXGlobalElements {
 #[derive(Debug, Default)]
 #[repr(C)]
 struct GlobalParams {
-    gamma_ratios: [f32; 4],
     viewport_size: [f32; 2],
-    grayscale_enhanced_contrast: f32,
-    subpixel_enhanced_contrast: f32,
+    text_contrast: f32,
+    text_gamma: f32,
     is_bgr: u32,
     depth_scale: f32,
     _pad: [u32; 2],

@@ -1,8 +1,7 @@
 cbuffer GlobalParams: register(b0) {
-    float4 gamma_ratios;
     float2 global_viewport_size;
-    float grayscale_enhanced_contrast;
-    float subpixel_enhanced_contrast;
+    float text_contrast;
+    float text_gamma;
     uint is_bgr;
     float depth_scale;
     uint2 global_pad;
@@ -1380,59 +1379,57 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     return output;
 }
 
-// Adapted from https://github.com/microsoft/terminal/blob/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas/dwrite.hlsl
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-float color_brightness(float3 color) {
-    // REC. 601 luminance coefficients for perceived brightness
-    return dot(color, float3(0.30f, 0.59f, 0.11f));
+// Skia's correcting coverage tables (SkMaskGamma.cpp), as Chrome builds them on Windows:
+// text_gamma 0 is the sRGB curve, and the text colour is quantised to 3 bits a channel.
+// pow(0, y) is NaN on some GPUs, so 0 is handled on its own.
+float to_luma(float x) {
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    if (text_gamma == 0.0f) {
+        return x <= 0.04045f ? x / 12.92f : pow((x + 0.055f) / 1.055f, 2.4f);
+    }
+    return pow(x, text_gamma);
 }
 
-float light_on_dark_contrast(float enhancedContrast, float3 color) {
-    float brightness = color_brightness(color);
-    float multiplier = saturate(4.0f * (0.75f - brightness));
-    return enhancedContrast * multiplier;
+float from_luma(float l) {
+    if (l <= 0.0f) {
+        return 0.0f;
+    }
+    if (text_gamma == 0.0f) {
+        return l <= 0.0031308f ? l * 12.92f : 1.055f * pow(l, 1.0f / 2.4f) - 0.055f;
+    }
+    return pow(l, 1.0f / text_gamma);
 }
 
-float enhance_contrast(float alpha, float k) {
-    return alpha * (k + 1.0f) / (alpha * k + 1.0f);
+float canonical_channel(float c) {
+    uint q = uint(round(saturate(c) * 255.0f)) >> 5;
+    return float((q << 5) | (q << 2) | (q >> 1)) / 255.0f;
 }
 
-float3 enhance_contrast3(float3 alpha, float k) {
-    return alpha * (k + 1.0f) / (alpha * k + 1.0f);
+float text_luminance(float3 color) {
+    float3 linear_color = float3(to_luma(color.r), to_luma(color.g), to_luma(color.b));
+    float l = dot(linear_color, float3(0.2126f, 0.7152f, 0.0722f));
+    return round(from_luma(l) * 255.0f) / 255.0f;
 }
 
-float apply_alpha_correction(float a, float b, float4 g) {
-    float brightness_adjustment = g.x * b + g.y;
-    float correction = brightness_adjustment * a + (g.z * b + g.w);
-    return a + a * (1.0f - a) * correction;
-}
-
-float3 apply_alpha_correction3(float3 a, float3 b, float4 g) {
-    float3 brightness_adjustment = g.x * b + g.y;
-    float3 correction = brightness_adjustment * a + (g.z * b + g.w);
-    return a + a * (1.0f - a) * correction;
-}
-
-float apply_contrast_and_gamma_correction(float sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios) {
-    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
-    float brightness = color_brightness(color);
-
-    float contrasted = enhance_contrast(sample, enhanced_contrast);
-    return apply_alpha_correction(contrasted, brightness, gamma_ratios);
-}
-
-float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios) {
-    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
-
-    float3 contrasted = enhance_contrast3(sample, enhanced_contrast);
-    return apply_alpha_correction3(contrasted, color, gamma_ratios);
+float correct_coverage(float coverage, float src) {
+    float a = round(saturate(coverage) * 255.0f) / 255.0f;
+    float dst = 1.0f - src;
+    float lin_dst = to_luma(dst);
+    float k = text_contrast * lin_dst;
+    float srca = a + (1.0f - a) * k * a;
+    float result = srca;
+    if (abs(src - dst) >= 1.0f / 256.0f) {
+        float lin_out = to_luma(src) * srca + (1.0f - srca) * lin_dst;
+        result = (from_luma(lin_out) - dst) / (src - dst);
+    }
+    return round(saturate(result) * 255.0f) / 255.0f;
 }
 
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
-    float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
+    float alpha_corrected = correct_coverage(sample, canonical_channel(text_luminance(input.color.rgb)));
     return float4(input.color.rgb, input.color.a * alpha_corrected);
 }
 
@@ -1445,7 +1442,10 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
     if (is_bgr) {
         sample = sample.bgr;
     }
-    float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
+    float3 alpha_corrected = float3(
+        correct_coverage(sample.r, canonical_channel(input.color.r)),
+        correct_coverage(sample.g, canonical_channel(input.color.g)),
+        correct_coverage(sample.b, canonical_channel(input.color.b)));
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);

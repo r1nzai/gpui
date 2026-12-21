@@ -13,7 +13,13 @@ use windows::{
     Win32::{
         Foundation::*,
         Globalization::GetUserDefaultLocaleName,
-        Graphics::{DirectWrite::*, Gdi::LOGFONTW},
+        Graphics::{
+            DirectWrite::*,
+            Gdi::{
+                GetMonitorInfoW, HMONITOR, LOGFONTW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW,
+                MonitorFromWindow,
+            },
+        },
         System::SystemServices::LOCALE_NAME_MAX_LENGTH,
         UI::WindowsAndMessaging::*,
     },
@@ -23,11 +29,10 @@ use windows_numerics::Vector2;
 
 use gpui::*;
 
+/// Skia's text contrast and gamma (gamma 0 being the sRGB curve), which Chrome takes on Windows.
 pub(crate) struct FontRenderingParams {
-    gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    #[cfg(feature = "d3d11")]
-    subpixel_enhanced_contrast: f32,
+    contrast: f32,
+    gamma: f32,
     #[cfg(feature = "d3d11")]
     is_bgr: bool,
 }
@@ -36,36 +41,59 @@ pub(crate) struct FontRenderingParams {
 impl From<&FontRenderingParams> for gpui_renderer_d3d11::FontRenderingParams {
     fn from(params: &FontRenderingParams) -> Self {
         let FontRenderingParams {
-            gamma_ratios,
-            grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast,
+            contrast,
+            gamma,
             is_bgr,
         } = *params;
         Self {
-            gamma_ratios,
-            grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast,
+            contrast,
+            gamma,
             is_bgr,
         }
     }
 }
 
-/// Returns the process-wide snapshot of DirectWrite's default rendering parameters.
+/// Returns the process-wide snapshot of the text rendering parameters, chosen as Chrome chooses them:
+/// DirectWrite's contrast and gamma for the primary display once ClearType has been tuned for it,
+/// else Skia's defaults. The ClearType level never applies.
 pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
     static PARAMS: OnceLock<FontRenderingParams> = OnceLock::new();
     PARAMS.get_or_init(|| unsafe {
         let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
-        let params: IDWriteRenderingParams1 =
-            factory.CreateRenderingParams().unwrap().cast().unwrap();
+        let monitor = MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY);
+        let params = factory
+            .CreateMonitorRenderingParams(monitor)
+            .or_else(|_| factory.CreateRenderingParams())
+            .unwrap();
+        let (contrast, gamma) = if cleartype_tuned(monitor) {
+            (
+                params.GetEnhancedContrast().clamp(0.0, 1.0),
+                params.GetGamma().clamp(0.0, 4.0 - f32::EPSILON),
+            )
+        } else {
+            (1.0, 0.0)
+        };
         FontRenderingParams {
-            gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
-            grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
-            #[cfg(feature = "d3d11")]
-            subpixel_enhanced_contrast: params.GetEnhancedContrast(),
+            contrast,
+            gamma,
             #[cfg(feature = "d3d11")]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
     })
+}
+
+fn cleartype_tuned(monitor: HMONITOR) -> bool {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+        return false;
+    }
+    let device = String::from_utf16_lossy(&info.szDevice);
+    let device = device.trim_end_matches('\0');
+    let display = device.rsplit('\\').next().unwrap_or(device);
+    windows_registry::CURRENT_USER
+        .open(format!("SOFTWARE\\Microsoft\\Avalon.Graphics\\{display}"))
+        .is_ok()
 }
 
 #[derive(Debug)]
@@ -1144,19 +1172,13 @@ impl ColorGlyphBitmap {
         coverage: &[u8],
         rendering_params: &FontRenderingParams,
     ) {
-        let FontRenderingParams {
-            gamma_ratios,
-            grayscale_enhanced_contrast,
-            ..
-        } = *rendering_params;
         let Rgba {
             r: red,
             g: green,
             b: blue,
             a: color_alpha,
         } = color;
-        let brightness = color_brightness([red, green, blue]);
-        let contrast = light_on_dark_contrast(grayscale_enhanced_contrast, brightness);
+        let luminance = canonical_channel(text_luminance([red, green, blue], rendering_params));
 
         let width = self.width as i32;
         let height = self.height as i32;
@@ -1190,11 +1212,7 @@ impl ColorGlyphBitmap {
                 return;
             };
             for index in 0..len {
-                let corrected = apply_alpha_correction(
-                    enhance_contrast(coverage_row[index] as f32 / 255.0, contrast),
-                    brightness,
-                    gamma_ratios,
-                );
+                let corrected = correct_coverage(coverage_row[index], luminance, rendering_params);
                 let alpha = (corrected * color_alpha).clamp(0.0, 1.0);
                 let remaining = 1.0 - alpha;
                 blue_row[index] = blue * alpha + blue_row[index] * remaining;
@@ -1237,23 +1255,52 @@ fn to_unorm8(value: f32) -> u8 {
 
 // These mirror the functions of the same names in `gpui_renderer_d3d11`'s `shaders.hlsl`.
 
-fn color_brightness([red, green, blue]: [f32; 3]) -> f32 {
-    red * 0.30 + green * 0.59 + blue * 0.11
+fn to_luma(x: f32, gamma: f32) -> f32 {
+    if gamma == 0.0 {
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    } else {
+        x.powf(gamma)
+    }
 }
 
-fn light_on_dark_contrast(enhanced_contrast: f32, brightness: f32) -> f32 {
-    enhanced_contrast * (4.0 * (0.75 - brightness)).clamp(0.0, 1.0)
+fn from_luma(l: f32, gamma: f32) -> f32 {
+    if gamma == 0.0 {
+        if l <= 0.0031308 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        }
+    } else {
+        l.powf(1.0 / gamma)
+    }
 }
 
-fn enhance_contrast(alpha: f32, contrast: f32) -> f32 {
-    alpha * (contrast + 1.0) / (alpha * contrast + 1.0)
+fn canonical_channel(c: f32) -> f32 {
+    let q = ((c.clamp(0.0, 1.0) * 255.0).round() as u32) >> 5;
+    ((q << 5) | (q << 2) | (q >> 1)) as f32 / 255.0
 }
 
-fn apply_alpha_correction(alpha: f32, brightness: f32, gamma_ratios: [f32; 4]) -> f32 {
-    let brightness_adjustment = gamma_ratios[0] * brightness + gamma_ratios[1];
-    let correction =
-        brightness_adjustment * alpha + (gamma_ratios[2] * brightness + gamma_ratios[3]);
-    alpha + alpha * (1.0 - alpha) * correction
+fn text_luminance(color: [f32; 3], params: &FontRenderingParams) -> f32 {
+    let [r, g, b] = color.map(|c| to_luma(c, params.gamma));
+    (from_luma(r * 0.2126 + g * 0.7152 + b * 0.0722, params.gamma) * 255.0).round() / 255.0
+}
+
+fn correct_coverage(coverage: u8, src: f32, params: &FontRenderingParams) -> f32 {
+    let a = coverage as f32 / 255.0;
+    let dst = 1.0 - src;
+    let lin_dst = to_luma(dst, params.gamma);
+    let srca = a + (1.0 - a) * params.contrast * lin_dst * a;
+    let result = if (src - dst).abs() < 1.0 / 256.0 {
+        srca
+    } else {
+        let lin_out = to_luma(src, params.gamma) * srca + (1.0 - srca) * lin_dst;
+        (from_luma(lin_out, params.gamma) - dst) / (src - dst)
+    };
+    (result.clamp(0.0, 1.0) * 255.0).round() / 255.0
 }
 
 struct TextRendererWrapper(IDWriteTextRenderer);
