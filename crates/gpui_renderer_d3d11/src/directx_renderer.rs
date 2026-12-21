@@ -489,6 +489,8 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                // Backdrop blur is only implemented by the wgpu renderer so far.
+                PrimitiveBatch::Backdrops(_) => Ok(()),
             }
             .with_context(|| {
                 format!(

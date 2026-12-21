@@ -821,6 +821,8 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
+                // Backdrop blur is only implemented by the wgpu renderer so far.
+                PrimitiveBatch::Backdrops(_) => {}
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }

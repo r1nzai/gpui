@@ -43,10 +43,13 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
+    /// Whether a native view or a backdrop was painted in the layer, which
+    /// then can't be drawn as one: what was painted after the view has to
+    /// cover it, and what was painted before a backdrop has to be under its blur.
     has_native_view: bool,
 }
+
+
 
 #[derive(Default)]
 #[expect(missing_docs)]
@@ -56,6 +59,7 @@ pub struct Scene {
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
     pub shadows: Vec<Shadow>,
+    pub backdrops: Vec<Backdrop>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
     pub underlines: Vec<Underline>,
@@ -76,6 +80,7 @@ impl Scene {
         self.layers.clear();
         self.paths.clear();
         self.shadows.clear();
+        self.backdrops.clear();
         self.quads.clear();
         self.underlines.clear();
         self.monochrome_sprites.clear();
@@ -186,7 +191,7 @@ impl Scene {
                 continue;
             };
             let primitive = primitive.clone();
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.kind().splits_layers() {
                 self.insert_layer_part(std::mem::take(&mut part));
                 self.insert_layer_part(vec![primitive]);
             } else {
@@ -200,12 +205,12 @@ impl Scene {
         let Some(first) = primitives.first() else {
             return;
         };
-        let mut bounds = first.clipped_bounds();
+        let mut bounds = first.order_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
         for primitive in &primitives {
             let kind = primitive.kind();
-            bounds = bounds.join(&primitive.clipped_bounds());
+            bounds = bounds.join(&primitive.order_bounds());
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
@@ -232,19 +237,19 @@ impl Scene {
         if let Some(&layer) = self.layer_stack.last()
             && let Some(layer) = self.layers.get_mut(layer)
         {
-            layer.bounds = layer.bounds.join(&clipped_bounds);
+            layer.bounds = layer.bounds.join(&primitive.order_bounds());
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.has_native_view |= kind.splits_layers();
             let index = self.paint_operations.len();
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
                 _ => layer.primitives.push(index..index + 1),
             }
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            let order =
+                self.primitive_bounds
+                    .insert(primitive.order_bounds(), kind, kind.max_shared_kind());
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
@@ -255,6 +260,7 @@ impl Scene {
     fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
+            Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop { order, ..backdrop }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
             Primitive::Path(mut path) => {
                 path.order = order;
@@ -307,6 +313,7 @@ impl Scene {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
+        sort_in_place(&mut self.backdrops, keys, |backdrop| (backdrop.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
@@ -373,6 +380,8 @@ impl Scene {
         BatchIterator {
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
+            backdrops_start: 0,
+            backdrops_iter: self.backdrops.iter().peekable(),
             quads_start: 0,
             quads_iter: self.quads.iter().peekable(),
             paths_start: 0,
@@ -454,6 +463,7 @@ pub fn quad_depth(quad_id: u32, scale: f32) -> f32 {
 )]
 pub(crate) enum PrimitiveKind {
     Shadow,
+    Backdrop,
     #[default]
     Quad,
     Path,
@@ -474,11 +484,19 @@ impl PrimitiveKind {
     /// one returned here. Otherwise, it needs a new draw order.
     fn max_shared_kind(self) -> Self {
         match self {
+            // Only what is drawn before it, its own shadow, can share a backdrop's order.
+            Self::Backdrop => Self::Shadow,
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
             kind => kind,
         }
+    }
+
+    /// Whether everything painted before a primitive of this kind must be
+    /// drawn before it, so a layer holding one can't share one draw order.
+    fn splits_layers(self) -> bool {
+        matches!(self, Self::Backdrop | Self::NativeView)
     }
 }
 
@@ -492,6 +510,7 @@ pub(crate) enum PaintOperation {
 #[expect(missing_docs)]
 pub enum Primitive {
     Shadow(Shadow),
+    Backdrop(Backdrop),
     Quad(Quad),
     Path(PaintedPath),
     Underline(Underline),
@@ -507,6 +526,7 @@ impl Primitive {
     pub(crate) fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
+            Primitive::Backdrop(_) => PrimitiveKind::Backdrop,
             Primitive::Quad(_) => PrimitiveKind::Quad,
             Primitive::Path(_) => PrimitiveKind::Path,
             Primitive::Underline(_) => PrimitiveKind::Underline,
@@ -521,6 +541,7 @@ impl Primitive {
     pub fn bounds(&self) -> &Bounds<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.bounds,
+            Primitive::Backdrop(backdrop) => &backdrop.bounds,
             Primitive::Quad(quad) => &quad.bounds,
             Primitive::Path(path) => &path.bounds,
             Primitive::Underline(underline) => &underline.bounds,
@@ -546,9 +567,22 @@ impl Primitive {
             .intersect(&self.content_mask().bounds)
     }
 
+    /// The bounds that place the primitive in the drawing order. A backdrop
+    /// reads what lies within its blur's reach, so it goes above all of that.
+    fn order_bounds(&self) -> Bounds<ScaledPixels> {
+        match self {
+            Primitive::Backdrop(backdrop) => backdrop
+                .bounds
+                .intersect(&backdrop.content_mask.bounds)
+                .dilate(ScaledPixels(backdrop.blur * BACKDROP_BLUR_REACH)),
+            _ => self.clipped_bounds(),
+        }
+    }
+
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.content_mask,
+            Primitive::Backdrop(backdrop) => &backdrop.content_mask,
             Primitive::Quad(quad) => &quad.content_mask,
             Primitive::Path(path) => &path.paint.content_mask,
             Primitive::Underline(underline) => &underline.content_mask,
@@ -571,6 +605,8 @@ impl Primitive {
 struct BatchIterator<'a> {
     shadows_start: usize,
     shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
+    backdrops_start: usize,
+    backdrops_iter: Peekable<slice::Iter<'a, Backdrop>>,
     quads_start: usize,
     quads_iter: Peekable<slice::Iter<'a, Quad>>,
     paths_start: usize,
@@ -597,6 +633,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.shadows_iter.peek().map(|s| s.order),
                 PrimitiveKind::Shadow,
+            ),
+            (
+                self.backdrops_iter.peek().map(|b| b.order),
+                PrimitiveKind::Backdrop,
             ),
             (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
             (
@@ -654,6 +694,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 }
                 self.shadows_start = shadows_end;
                 Some(PrimitiveBatch::Shadows(shadows_start..shadows_end))
+            }
+            PrimitiveKind::Backdrop => {
+                let backdrops_start = self.backdrops_start;
+                let mut backdrops_end = backdrops_start + 1;
+                self.backdrops_iter.next();
+                while self
+                    .backdrops_iter
+                    .next_if(|backdrop| (backdrop.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    backdrops_end += 1;
+                }
+                self.backdrops_start = backdrops_end;
+                Some(PrimitiveBatch::Backdrops(backdrops_start..backdrops_end))
             }
             PrimitiveKind::Quad => {
                 let quads_start = self.quads_start;
@@ -805,6 +859,7 @@ impl<'a> Iterator for BatchIterator<'a> {
 #[allow(missing_docs)]
 pub enum PrimitiveBatch {
     Shadows(Range<usize>),
+    Backdrops(Range<usize>),
     Quads(Range<usize>),
     Paths(Range<usize>),
     Underlines(Range<usize>),
@@ -830,6 +885,7 @@ impl PrimitiveBatch {
     pub fn label(&self) -> String {
         match self {
             Self::Shadows(range) => format!("shadows ({})", range.len()),
+            Self::Backdrops(range) => format!("backdrops ({})", range.len()),
             Self::Quads(range) => format!("quads ({})", range.len()),
             Self::Paths(range) => format!("paths ({})", range.len()),
             Self::Underlines(range) => format!("underlines ({})", range.len()),
@@ -857,6 +913,32 @@ impl PrimitiveBatch {
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
+    }
+}
+
+/// How far a backdrop's gaussian reaches, in standard deviations.
+pub const BACKDROP_BLUR_REACH: f32 = 3.;
+
+/// Blurs what has been drawn behind its bounds, like CSS `backdrop-filter`.
+#[derive(Default, Debug, Copy, Clone)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct Backdrop {
+    pub order: DrawOrder,
+    /// The standard deviation of the blur, in scaled pixels.
+    pub blur: f32,
+    /// CSS `saturate()` applied after the blur: 1 leaves the colours as they are.
+    pub saturation: f32,
+    /// How much of the filtered backdrop shows through.
+    pub opacity: f32,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+}
+
+impl From<Backdrop> for Primitive {
+    fn from(backdrop: Backdrop) -> Self {
+        Primitive::Backdrop(backdrop)
     }
 }
 
@@ -911,6 +993,9 @@ pub struct Shadow {
     pub color: Hsla,
     pub shape_bounds: Bounds<ScaledPixels>,
     pub shape_corner_radii: Corners<ScaledPixels>,
+    /// The element that casts the shadow, whose corners are `corner_radii`. A drop shadow
+    /// is clipped to outside it, as CSS draws one, so a translucent fill doesn't show it.
+    pub element_bounds: Bounds<ScaledPixels>,
     pub inset: PaddedBool32,
     pub pad: u32, // align to 8 bytes
 }

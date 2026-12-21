@@ -46,3 +46,14 @@ fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
 fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
     return b_poly_sprites[instance_id];
 }
+
+@group(1) @binding(0) var<storage, read> b_backdrops: array<Backdrop>;
+@group(1) @binding(0) var<storage, read> b_blur_passes: array<BlurPass>;
+
+fn load_backdrop(instance_id: u32) -> Backdrop {
+    return b_backdrops[instance_id];
+}
+
+fn load_blur_pass(instance_id: u32) -> BlurPass {
+    return b_blur_passes[instance_id];
+}

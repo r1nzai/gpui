@@ -191,7 +191,7 @@ fn load_quad(instance_id: u32) -> Quad {
 }
 
 fn load_shadow(instance_id: u32) -> Shadow {
-    var cursor = instance_cursor(instance_id * 28u);
+    var cursor = instance_cursor(instance_id * 32u);
     return Shadow(
         read_word(&cursor),
         read_f32(&cursor),
@@ -201,6 +201,7 @@ fn load_shadow(instance_id: u32) -> Shadow {
         read_hsla(&cursor),
         read_bounds(&cursor),
         read_corners(&cursor),
+        read_bounds(&cursor),
         read_word(&cursor),
         read_word(&cursor),
     );
@@ -283,4 +284,22 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
         read_bounds(&cursor),
         read_corners(&cursor),
     );
+}
+
+fn load_backdrop(instance_id: u32) -> Backdrop {
+    var cursor = instance_cursor(instance_id * 16u);
+    return Backdrop(
+        read_word(&cursor),
+        read_f32(&cursor),
+        read_f32(&cursor),
+        read_f32(&cursor),
+        read_bounds(&cursor),
+        read_bounds(&cursor),
+        read_corners(&cursor),
+    );
+}
+
+fn load_blur_pass(instance_id: u32) -> BlurPass {
+    var cursor = instance_cursor(instance_id * 4u);
+    return BlurPass(read_vec2_f32(&cursor), read_f32(&cursor), read_word(&cursor));
 }

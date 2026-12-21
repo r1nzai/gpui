@@ -291,6 +291,12 @@ pub struct Style {
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
+    /// Blur whatever is painted behind this element, like CSS `backdrop-filter: blur()`
+    pub backdrop_blur: Option<Pixels>,
+
+    /// Saturate the blurred backdrop, like CSS `backdrop-filter: saturate()`
+    pub backdrop_saturation: Option<f32>,
+
     /// The text style of this element
     #[refineable]
     pub text: TextStyleRefinement,
@@ -710,6 +716,11 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
+        if let Some(blur) = self.backdrop_blur {
+            let saturation = self.backdrop_saturation.unwrap_or(1.);
+            window.paint_backdrop(bounds, corner_radii, blur, saturation);
+        }
+
         let background_color = self.background.as_ref().and_then(Fill::color);
         if background_color.is_some_and(|color| !color.is_transparent()) {
             let mut border_color = match background_color {
@@ -806,6 +817,8 @@ impl Default for Style {
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
+            backdrop_blur: None,
+            backdrop_saturation: None,
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,

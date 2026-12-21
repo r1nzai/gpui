@@ -325,6 +325,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
                 color: rectangle.color,
                 shape_bounds: bounds,
                 shape_corner_radii: Corners::all(gpui::ScaledPixels(4.)),
+                element_bounds: bounds,
                 inset: false.into(),
                 pad: 0,
             }),

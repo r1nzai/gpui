@@ -742,6 +742,18 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Blurs whatever is painted behind this element, like CSS `backdrop-filter: blur()`.
+    fn backdrop_blur(mut self, blur: crate::Pixels) -> Self {
+        self.style().backdrop_blur = Some(blur);
+        self
+    }
+
+    /// Saturates the blurred backdrop, like CSS `backdrop-filter: saturate()`.
+    fn backdrop_saturate(mut self, saturation: f32) -> Self {
+        self.style().backdrop_saturation = Some(saturation);
+        self
+    }
+
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);
