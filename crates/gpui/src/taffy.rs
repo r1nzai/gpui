@@ -737,8 +737,13 @@ impl From<LayoutId> for NodeId {
     }
 }
 
+// Heights stay fractional, as CSS stacks line boxes (16.8px lines don't drift a pixel every few
+// lines); widths round up, since text re-wraps against its laid-out width when it paints.
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
-    size.map(|d| ceil_to_device_pixel(d.0.max(0.0), scale_factor))
+    Size {
+        width: ceil_to_device_pixel(size.width.0.max(0.0), scale_factor),
+        height: size.height.0.max(0.0),
+    }
 }
 
 fn border_widths_to_taffy(

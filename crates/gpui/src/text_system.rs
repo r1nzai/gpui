@@ -58,10 +58,18 @@ pub const SUBPIXEL_VARIANTS_Y: u8 = 1;
 // Leave enough room below the underline for its stroke while keeping it below the baseline.
 const UNDERLINE_DESCENT_OFFSET_FACTOR: f32 = 0.618;
 
+/// Where a line's baseline sits below its top, as Chrome places it: the font's ascent and descent
+/// rounded to whole device pixels, and half the leading rounded down onto the ascent.
+pub fn baseline_in_line(line_height: Pixels, ascent: Pixels, descent: Pixels, scale_factor: f32) -> Pixels {
+    let ascent = (ascent.0 * scale_factor).round();
+    let descent = (descent.0 * scale_factor).round();
+    let half_leading = ((line_height.0 * scale_factor - ascent - descent) / 2.).floor();
+    px((half_leading + ascent) / scale_factor)
+}
+
 /// Returns the vertical offset used to paint an underline within a line.
-pub fn underline_y_offset(line_height: Pixels, ascent: Pixels, descent: Pixels) -> Pixels {
-    let padding_top = (line_height - ascent - descent) / 2.;
-    padding_top + ascent + descent * UNDERLINE_DESCENT_OFFSET_FACTOR
+pub fn underline_y_offset(line_height: Pixels, ascent: Pixels, descent: Pixels, scale_factor: f32) -> Pixels {
+    baseline_in_line(line_height, ascent, descent, scale_factor) + descent * UNDERLINE_DESCENT_OFFSET_FACTOR
 }
 
 const MAX_REPORTED_MISSING_GLYPHS: usize = 1024;
@@ -493,9 +501,10 @@ impl TextSystem {
         font_id: FontId,
         font_size: Pixels,
         line_height: Pixels,
+        scale_factor: f32,
     ) -> Pixels {
         self.read_metrics(font_id, |metrics| {
-            metrics.baseline_offset(font_size, line_height)
+            metrics.baseline_offset(font_size, line_height, scale_factor)
         })
     }
 
@@ -748,9 +757,10 @@ impl WindowTextSystem {
         font_id: FontId,
         font_size: Pixels,
         line_height: Pixels,
+        scale_factor: f32,
     ) -> Pixels {
         self.font_metrics(font_id)
-            .baseline_offset(font_size, line_height)
+            .baseline_offset(font_size, line_height, scale_factor)
     }
 
     /// Changes whenever fonts are added, which can change how any text is shaped.
@@ -1373,11 +1383,8 @@ impl FontMetrics {
     }
 
     /// Returns the recommended baseline offset for the given font size and line height.
-    pub fn baseline_offset(&self, font_size: Pixels, line_height: Pixels) -> Pixels {
-        let ascent = self.ascent(font_size);
-        let descent = self.descent(font_size);
-        let padding_top = (line_height - ascent - descent) / 2.;
-        padding_top + ascent
+    pub fn baseline_offset(&self, font_size: Pixels, line_height: Pixels, scale_factor: f32) -> Pixels {
+        baseline_in_line(line_height, self.ascent(font_size), self.descent(font_size), scale_factor)
     }
 }
 
@@ -1543,8 +1550,8 @@ pub(crate) mod font_resolution_tests {
             text_system.bounding_box(dense_font, px(16.))
         );
         assert_eq!(
-            window_text_system.baseline_offset(dense_font, px(16.), px(24.)),
-            text_system.baseline_offset(dense_font, px(16.), px(24.))
+            window_text_system.baseline_offset(dense_font, px(16.), px(24.), 1.),
+            text_system.baseline_offset(dense_font, px(16.), px(24.), 1.)
         );
         assert_eq!(
             window_text_system.units_per_em(overflow_font),
