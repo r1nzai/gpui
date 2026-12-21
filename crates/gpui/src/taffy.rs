@@ -1,10 +1,7 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
     Point, Size, Style, Window, size,
-    util::{
-        ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
-        round_to_device_pixel,
-    },
+    util::{round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel},
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
@@ -587,8 +584,8 @@ impl TaffyLayoutEngine {
     //  1. Pre-layout metric snapping. Before Taffy computes layout, all
     //     authored absolute lengths are rounded in `to_taffy`. This
     //     includes borders, padding, gaps, and explicit sizes.
-    //     Custom-measured leaf nodes have their measured sizes rounded up
-    //     to integer device-pixel lengths.
+    //     Custom-measured leaf nodes have their measured widths rounded up
+    //     to CSS's layout unit, 1/64 of a device pixel.
     //
     //  2. Post-layout edge snapping. After Taffy resolves the tree, layout
     //     relationships such as flex shares, grid tracks, percentages, and
@@ -635,6 +632,16 @@ impl TaffyLayoutEngine {
     // edges will still close globally, and painted border widths are still
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
+
+    /// Where layout put the element's outer box, before snapping to device pixels.
+    pub fn layout_origin(&mut self, id: LayoutId, scale_factor: f32) -> Point<Pixels> {
+        self.layout_bounds(id, scale_factor);
+        let origin = self.absolute_outer_origins[&id];
+        Point::new(
+            Pixels(origin.x / scale_factor),
+            Pixels(origin.y / scale_factor),
+        )
+    }
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
@@ -738,10 +745,11 @@ impl From<LayoutId> for NodeId {
 }
 
 // Heights stay fractional, as CSS stacks line boxes (16.8px lines don't drift a pixel every few
-// lines); widths round up, since text re-wraps against its laid-out width when it paints.
+// lines); widths round up to CSS's layout unit, 1/64 of a device pixel, as Chrome sizes content,
+// so text measured into its own width never wraps.
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
     Size {
-        width: ceil_to_device_pixel(size.width.0.max(0.0), scale_factor),
+        width: (size.width.0.max(0.0) * scale_factor * 64.0).ceil() / 64.0,
         height: size.height.0.max(0.0),
     }
 }

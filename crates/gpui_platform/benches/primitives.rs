@@ -240,6 +240,7 @@ fn paint(rectangle: &Rectangle, window: &mut Window, cx: &mut App) {
                 thickness: rectangle.bounds.size.height.min(px(4.)),
                 color: Some(rectangle.color),
                 wavy: false,
+                offset: None,
             },
         ),
         Kind::Path { path, .. } => window.paint_path(path.clone(), rectangle.color),

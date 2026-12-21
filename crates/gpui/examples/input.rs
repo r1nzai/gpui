@@ -539,6 +539,7 @@ impl Element for TextElement {
                         color: Some(run.color),
                         thickness: px(1.0),
                         wavy: false,
+                        offset: None,
                     }),
                     ..run.clone()
                 },

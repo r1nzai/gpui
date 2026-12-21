@@ -1539,6 +1539,8 @@ pub struct Window {
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
+    /// How far the element being prepainted lies from its snapped bounds: text paints there.
+    pub(crate) unsnapped_offset: Point<Pixels>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2747,6 +2749,7 @@ impl Window {
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
+            unsnapped_offset: Point::default(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -6382,6 +6385,17 @@ impl Window {
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
     /// This method should only be called as part of element drawing.
+    /// Where layout put the element, before its edges snap to device pixels: CSS paints text
+    /// there, where boxes snap.
+    pub(crate) fn layout_origin_unsnapped(&mut self, layout_id: LayoutId) -> Point<Pixels> {
+        let scale_factor = self.scale_factor();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .layout_origin(layout_id, scale_factor)
+            + self.element_offset()
+    }
+
     pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
         self.invalidator.debug_assert_prepaint();
 
@@ -11205,6 +11219,7 @@ mod tests {
                                 thickness: px(thickness as f32 / 4.),
                                 color: Some(hsla(0.25, 0.5, 0.75, 0.5)),
                                 wavy,
+                                offset: None,
                             };
                             let bounds = Bounds::new(
                                 point(snap(origin), snap(-origin)),
@@ -11290,6 +11305,7 @@ mod tests {
                 thickness: px(1.),
                 color: None,
                 wavy: true,
+                offset: None,
             };
             let origin = point(px(2.888_183_8), px(15.357_917));
             let width = px(23.848_145) - origin.x;
@@ -11332,6 +11348,7 @@ mod tests {
                 thickness: px(2.),
                 color: Some(hsla(0.25, 0.5, 0.75, 0.5)),
                 wavy: true,
+                offset: None,
             };
             let origin = point(px(-1.25), px(9.25));
             let width = px(24.);
@@ -11384,6 +11401,7 @@ mod tests {
                 thickness: px(1.),
                 color: None,
                 wavy: true,
+                offset: None,
             };
             let origin = point(px(-4.), px(-1.));
             let width = px(8.);

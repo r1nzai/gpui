@@ -3750,7 +3750,7 @@ impl Interactivity {
 #[derive(Default)]
 pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
-    pub(crate) transition: Option<TransitionState>,
+    pub(crate) transition: Option<Box<TransitionState>>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
@@ -6060,16 +6060,16 @@ impl Transition {
     fn apply(
         &self,
         target: Style,
-        state: &mut Option<TransitionState>,
+        state: &mut Option<Box<TransitionState>>,
         now: Instant,
         window: &Window,
     ) -> Style {
         let Some(state) = state else {
-            *state = Some(TransitionState {
+            *state = Some(Box::new(TransitionState {
                 from: target.clone(),
                 to: target.clone(),
                 started: now - self.duration,
-            });
+            }));
             return target;
         };
         if state.to.transitions_to(&target) {

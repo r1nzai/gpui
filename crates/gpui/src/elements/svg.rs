@@ -174,8 +174,10 @@ impl Element for Svg {
                     None => pose.map_or(1., |pose| pose.alpha_factor()),
                 };
 
+                // Without a color of its own, an SVG takes the text color, as currentColor does.
+                let color = style.text.color.or(Some(window.text_style().color));
                 if let Some((data, path)) = self.data.as_ref().zip(self.data_path.as_ref()) {
-                    if let Some(color) = style.text.color {
+                    if let Some(color) = color {
                         window
                             .paint_animated_svg(
                                 bounds,
@@ -188,9 +190,7 @@ impl Element for Svg {
                             )
                             .log_err();
                     }
-                } else if let Some((path, color)) =
-                    self.external_path.as_ref().zip(style.text.color)
-                {
+                } else if let Some((path, color)) = self.external_path.as_ref().zip(color) {
                     let Some(bytes) = window
                         .use_asset::<SvgAsset>(path, cx)
                         .and_then(|asset| asset.log_err())
@@ -209,7 +209,7 @@ impl Element for Svg {
                             cx,
                         )
                         .log_err();
-                } else if let Some((path, color)) = self.path.as_ref().zip(style.text.color) {
+                } else if let Some((path, color)) = self.path.as_ref().zip(color) {
                     window
                         .paint_animated_svg(
                             bounds,

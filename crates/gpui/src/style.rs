@@ -1086,6 +1086,10 @@ pub struct UnderlineStyle {
 
     /// Whether the underline should be wavy, like in a spell checker.
     pub wavy: bool,
+
+    /// How far below the baseline it sits, as CSS's `text-underline-offset`; without one, where
+    /// the line's descent puts it.
+    pub offset: Option<Pixels>,
 }
 
 /// The properties that can be applied to a strikethrough.
@@ -1630,6 +1634,7 @@ mod tests {
                 thickness: px(2.),
                 color: Some(red()),
                 wavy: true,
+                offset: None,
             }),
         };
         let expected_style = style_b;
@@ -1662,6 +1667,7 @@ mod tests {
                 thickness: px(4.),
                 color: None,
                 wavy: false,
+                offset: None,
             }),
         };
 
@@ -1680,6 +1686,7 @@ mod tests {
                 thickness: px(4.),
                 color: None,
                 wavy: false,
+                offset: None,
             }),
         };
 

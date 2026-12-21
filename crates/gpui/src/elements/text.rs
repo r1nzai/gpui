@@ -276,7 +276,7 @@ impl Element for &'static str {
         _window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self)
+        text_layout.prepaint(bounds, self, _window)
     }
 
     fn paint(
@@ -342,7 +342,7 @@ impl Element for SharedString {
         _window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref())
+        text_layout.prepaint(bounds, self.as_ref(), _window)
     }
 
     fn paint(
@@ -560,7 +560,7 @@ impl Element for StyledText {
         _window: &mut Window,
         _cx: &mut App,
     ) {
-        self.layout.prepaint(bounds, &self.text)
+        self.layout.prepaint(bounds, &self.text, _window)
     }
 
     fn paint(
@@ -596,6 +596,7 @@ struct TextLayoutInner {
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+    paint_origin: Option<Point<Pixels>>,
 }
 
 /// What a text element's size depends on, and where its measurement is stored for
@@ -641,6 +642,7 @@ impl TextMeasure {
             return false;
         };
         measured.bounds = None;
+        measured.paint_origin = None;
         *self.element_state.0.borrow_mut() = Some(measured);
         true
     }
@@ -769,8 +771,11 @@ impl TextMeasure {
         for line in &lines {
             let line_size = line.size(line_height);
             size.height += line_size.height;
-            size.width = size.width.max(line_size.width).ceil();
+            size.width = size.width.max(line_size.width);
         }
+        // Up to CSS's layout unit, 1/64px, as Chrome sizes text, so that laid out at its own width
+        // it never wraps.
+        size.width = Pixels((size.width.0 * 64.0).ceil() / 64.0);
         if final_layout || element_state.0.borrow().is_none() {
             element_state.0.borrow_mut().replace(TextLayoutInner {
                 lines,
@@ -780,6 +785,7 @@ impl TextMeasure {
                 truncate_width,
                 size: Some(size),
                 bounds: None,
+                paint_origin: None,
             });
         }
         size
@@ -804,6 +810,7 @@ impl TextLayoutInner {
             truncate_width: self.truncate_width,
             size: self.size,
             bounds: None,
+            paint_origin: None,
         }
     }
 }
@@ -854,13 +861,18 @@ impl TextLayout {
         }
     }
 
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &Window) {
         let mut element_state = self.0.borrow_mut();
         let element_state = element_state
             .as_mut()
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
         element_state.bounds = Some(bounds);
+        // Glyphs go where layout put them across, as CSS paints text, though the box snapped.
+        element_state.paint_origin = Some(crate::point(
+            bounds.origin.x + window.unsnapped_offset.x,
+            bounds.origin.y,
+        ));
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -925,7 +937,7 @@ impl TextLayout {
             .bounds
             .context("prepaint has not been performed")?;
         let line_height = element_state.line_height;
-        let mut line_origin = bounds.origin;
+        let mut line_origin = element_state.paint_origin.unwrap_or(bounds.origin);
         let text_style = window.text_style();
         for line in &element_state.lines {
             if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
@@ -970,7 +982,7 @@ impl TextLayout {
         }
 
         let line_height = element_state.line_height;
-        let mut line_origin = bounds.origin;
+        let mut line_origin = element_state.paint_origin.unwrap_or(bounds.origin);
         let mut line_start_ix = 0;
         for line in &element_state.lines {
             let line_bottom = line_origin.y + line.size(line_height).height;
@@ -1000,7 +1012,7 @@ impl TextLayout {
             .expect("prepaint has not been performed");
         let line_height = element_state.line_height;
 
-        let mut line_origin = bounds.origin;
+        let mut line_origin = element_state.paint_origin.unwrap_or(bounds.origin);
         let mut line_start_ix = 0;
 
         for line in &element_state.lines {

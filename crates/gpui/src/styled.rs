@@ -622,6 +622,19 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Underlines the text `offset` below its baseline, as CSS's `text-underline-offset`.
+    fn underline_offset(mut self, offset: crate::Pixels) -> Self {
+        let style = self.text_style();
+        style.underline = Some(UnderlineStyle {
+            offset: Some(offset),
+            ..style.underline.unwrap_or(UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            })
+        });
+        self
+    }
+
     /// Sets the decoration of the text to have a line through it.
     /// [Docs](https://tailwindcss.com/docs/text-decoration-line#adding-a-line-through-text)
     fn line_through(mut self) -> Self {
