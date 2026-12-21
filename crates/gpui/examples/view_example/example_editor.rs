@@ -404,6 +404,7 @@ impl Element for EditorText {
             let placeholder: SharedString = "Type here...".into();
             let run = TextRun {
                 len: placeholder.len(),
+                letter_spacing: Default::default(),
                 font: style.font(),
                 color: hsla(0., 0., 0.5, 0.5),
                 background_color: None,
@@ -422,6 +423,7 @@ impl Element for EditorText {
                     let text: SharedString = SharedString::from(line_str.to_string());
                     let run = TextRun {
                         len: text.len(),
+                        letter_spacing: Default::default(),
                         font: style.font(),
                         color: text_color,
                         background_color: None,

@@ -1,7 +1,7 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
     SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset, baseline_in_line,
+    WrappedLineLayout, baseline_in_line, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -1109,7 +1109,13 @@ mod tests {
                     )
                     .unwrap();
                     let start = px(origin_x + offset);
-                    let y = origin.y + underline_y_offset(line_height, line.ascent, line.descent, window.scale_factor());
+                    let y = origin.y
+                        + underline_y_offset(
+                            line_height,
+                            line.ascent,
+                            line.descent,
+                            window.scale_factor(),
+                        );
                     assert_eq!(
                         strokes,
                         [
@@ -1195,7 +1201,13 @@ mod tests {
                 / 2.;
             let origin = point(px(40.25), px(10.25));
             let line_height = px(20.);
-            let y = origin.y + underline_y_offset(line_height, line.ascent, line.descent, window.scale_factor());
+            let y = origin.y
+                + underline_y_offset(
+                    line_height,
+                    line.ascent,
+                    line.descent,
+                    window.scale_factor(),
+                );
             for (align, offset) in [
                 (TextAlign::Left, 0.),
                 (TextAlign::Center, 16.),
@@ -1264,7 +1276,13 @@ mod tests {
                     / 2.;
                 let origin = point(px(40.25), px(10.25));
                 let line_height = px(20.);
-                let y = origin.y + underline_y_offset(line_height, line.ascent, line.descent, window.scale_factor());
+                let y = origin.y
+                    + underline_y_offset(
+                        line_height,
+                        line.ascent,
+                        line.descent,
+                        window.scale_factor(),
+                    );
                 let wrapped = WrappedLine {
                     layout: Arc::new(WrappedLineLayout {
                         unwrapped_layout: line.layout,
@@ -1579,6 +1597,7 @@ mod tests {
             px(16.),
             &[TextRun {
                 len: text.len(),
+                letter_spacing: Default::default(),
                 font: font(".ZedMono"),
                 color: black(),
                 ..TextRun::default()

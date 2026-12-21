@@ -913,6 +913,7 @@ mod tests {
             px(16.),
             &[FontRun {
                 font_id: configured_id,
+                letter_spacing: Default::default(),
                 len: 6,
             }],
         );
@@ -949,6 +950,7 @@ mod tests {
                 px(size),
                 &[FontRun {
                     font_id,
+                    letter_spacing: Default::default(),
                     len: text.len(),
                 }],
             );
@@ -961,10 +963,12 @@ mod tests {
                 &[
                     FontRun {
                         font_id,
+                        letter_spacing: Default::default(),
                         len: bom.len(),
                     },
                     FontRun {
                         font_id,
+                        letter_spacing: Default::default(),
                         len: text.len(),
                     },
                 ],
@@ -983,7 +987,15 @@ mod tests {
         let mut entry_count = 0;
         for font_id in font_ids {
             for font_size in [px(12.), px(24.)] {
-                fonts.layout_line("abc", font_size, &[FontRun { font_id, len: 3 }]);
+                fonts.layout_line(
+                    "abc",
+                    font_size,
+                    &[FontRun {
+                        font_id,
+                        len: 3,
+                        letter_spacing: Default::default(),
+                    }],
+                );
                 entry_count += 1;
                 let style = {
                     let state = fonts.0.read();
@@ -1000,6 +1012,7 @@ mod tests {
                         font_size,
                         &[FontRun {
                             font_id,
+                            letter_spacing: Default::default(),
                             len: text.len(),
                         }],
                     );
@@ -1022,7 +1035,15 @@ mod tests {
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
         for size in [12., 24.] {
-            let space = fonts.layout_line(" ", px(size), &[FontRun { font_id, len: 1 }]);
+            let space = fonts.layout_line(
+                " ",
+                px(size),
+                &[FontRun {
+                    font_id,
+                    len: 1,
+                    letter_spacing: Default::default(),
+                }],
+            );
             let interval = 4. * f32::from(space.width);
             let position_after_tabs = |text: &str| {
                 let layout = fonts.layout_line(
@@ -1030,6 +1051,7 @@ mod tests {
                     px(size),
                     &[FontRun {
                         font_id,
+                        letter_spacing: Default::default(),
                         len: text.len(),
                     }],
                 );
@@ -1046,7 +1068,15 @@ mod tests {
             assert!((position_after_tabs("\t\tX") - 2. * interval).abs() < 0.01);
             assert!((position_after_tabs(" \tX") - interval).abs() < 0.01);
 
-            let trailing = fonts.layout_line("\t\t", px(size), &[FontRun { font_id, len: 2 }]);
+            let trailing = fonts.layout_line(
+                "\t\t",
+                px(size),
+                &[FontRun {
+                    font_id,
+                    len: 2,
+                    letter_spacing: Default::default(),
+                }],
+            );
             assert!((f32::from(trailing.width) - 2. * interval).abs() < 0.01);
         }
     }
@@ -1062,6 +1092,7 @@ mod tests {
             size,
             &[FontRun {
                 font_id: first,
+                letter_spacing: Default::default(),
                 len: 1,
             }],
         );
@@ -1070,6 +1101,7 @@ mod tests {
             size,
             &[FontRun {
                 font_id: second,
+                letter_spacing: Default::default(),
                 len: 1,
             }],
         );
@@ -1082,10 +1114,12 @@ mod tests {
             &[
                 FontRun {
                     font_id: first,
+                    letter_spacing: Default::default(),
                     len: 1,
                 },
                 FontRun {
                     font_id: second,
+                    letter_spacing: Default::default(),
                     len: text.len() - 1,
                 },
             ],
@@ -1112,7 +1146,11 @@ mod tests {
         let glyphs = |text: &str, runs: &[(FontId, usize)]| -> Vec<GlyphId> {
             let runs = runs
                 .iter()
-                .map(|&(font_id, len)| FontRun { font_id, len })
+                .map(|&(font_id, len)| FontRun {
+                    font_id,
+                    len,
+                    letter_spacing: Default::default(),
+                })
                 .collect::<Vec<_>>();
             fonts
                 .layout_line(text, px(16.), &runs)
@@ -1170,7 +1208,18 @@ mod tests {
     fn test_layout_line_reuses_sized_fonts() {
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
-        let runs = [FontRun { font_id, len: 2 }, FontRun { font_id, len: 3 }];
+        let runs = [
+            FontRun {
+                font_id,
+                len: 2,
+                letter_spacing: Default::default(),
+            },
+            FontRun {
+                font_id,
+                len: 3,
+                letter_spacing: Default::default(),
+            },
+        ];
         fonts.layout_line("fi fl", px(16.), &runs);
         let first = fonts.0.read().sized_fonts.clone();
         fonts.layout_line("fi fl", px(16.), &runs);
@@ -1193,7 +1242,15 @@ mod tests {
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
         for step in 0..MAX_SIZED_FONTS + 10 {
             let size = px(10. + step as f32 / 64.);
-            fonts.layout_line("a", size, &[FontRun { font_id, len: 1 }]);
+            fonts.layout_line(
+                "a",
+                size,
+                &[FontRun {
+                    font_id,
+                    len: 1,
+                    letter_spacing: Default::default(),
+                }],
+            );
         }
         assert!(fonts.0.read().sized_fonts.len() <= MAX_SIZED_FONTS);
     }
@@ -1205,6 +1262,7 @@ mod tests {
         let line = "\u{feff}";
         let mut style = FontRun {
             font_id,
+            letter_spacing: Default::default(),
             len: line.len(),
         };
 
@@ -1226,10 +1284,12 @@ mod tests {
         let font_runs = &[
             FontRun {
                 len: "\u{feff}".len(),
+                letter_spacing: Default::default(),
                 font_id,
             },
             FontRun {
                 len: "ab".len(),
+                letter_spacing: Default::default(),
                 font_id,
             },
         ];
@@ -1249,8 +1309,16 @@ mod tests {
 
         let text = "hello world";
         let font_runs = &[
-            FontRun { font_id, len: 5 }, // "hello"
-            FontRun { font_id, len: 6 }, // " world"
+            FontRun {
+                font_id,
+                len: 5,
+                letter_spacing: Default::default(),
+            }, // "hello"
+            FontRun {
+                font_id,
+                len: 6,
+                letter_spacing: Default::default(),
+            }, // " world"
         ];
 
         let layout = fonts.layout_line(text, px(16.), font_runs);
@@ -1270,10 +1338,15 @@ mod tests {
         // Test with different font runs - should not insert ZWNJ
         let font_id2 = fonts.font_id(&font("Times")).unwrap_or(font_id);
         let font_runs_different = &[
-            FontRun { font_id, len: 5 }, // "hello"
+            FontRun {
+                font_id,
+                len: 5,
+                letter_spacing: Default::default(),
+            }, // "hello"
             // " world"
             FontRun {
                 font_id: font_id2,
+                letter_spacing: Default::default(),
                 len: 6,
             },
         ];
@@ -1299,15 +1372,31 @@ mod tests {
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
 
         let text = "hello";
-        let font_runs = &[FontRun { font_id, len: 5 }];
+        let font_runs = &[FontRun {
+            font_id,
+            len: 5,
+            letter_spacing: Default::default(),
+        }];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());
 
         let text = "abc";
         let font_runs = &[
-            FontRun { font_id, len: 1 }, // "a"
-            FontRun { font_id, len: 1 }, // "b"
-            FontRun { font_id, len: 1 }, // "c"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: Default::default(),
+            }, // "a"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: Default::default(),
+            }, // "b"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: Default::default(),
+            }, // "c"
         ];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());

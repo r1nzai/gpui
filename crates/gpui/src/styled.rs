@@ -516,6 +516,14 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the space after each character, in ems of the font size, as CSS's `letter-spacing`.
+    ///
+    /// This value cascades to its child elements.
+    fn letter_spacing(mut self, ems: f32) -> Self {
+        self.text_style().letter_spacing = Some(crate::LetterSpacing(ems));
+        self
+    }
+
     /// Sets the font weight of this element
     ///
     /// This value cascades to its child elements.

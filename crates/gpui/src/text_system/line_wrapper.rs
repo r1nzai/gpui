@@ -855,6 +855,7 @@ mod tests {
             .iter()
             .map(|run_len| TextRun {
                 len: *run_len,
+                letter_spacing: Default::default(),
                 font: Font {
                     family: "Dummy".into(),
                     features: FontFeatures::default(),
@@ -1426,16 +1427,19 @@ mod tests {
         let runs = [
             TextRun {
                 len: 4,
+                letter_spacing: Default::default(),
                 color: crate::Hsla::red(),
                 ..Default::default()
             },
             TextRun {
                 len: 4,
+                letter_spacing: Default::default(),
                 color: crate::Hsla::blue(),
                 ..Default::default()
             },
             TextRun {
                 len: 4,
+                letter_spacing: Default::default(),
                 color: crate::Hsla::green(),
                 ..Default::default()
             },
@@ -1488,6 +1492,7 @@ mod tests {
 
         let single_run = TextRun {
             len: 12,
+            letter_spacing: Default::default(),
             color: red,
             ..Default::default()
         };
@@ -1500,6 +1505,7 @@ mod tests {
             ),
             vec![TextRun {
                 len: 7,
+                letter_spacing: Default::default(),
                 ..single_run
             }],
         );
@@ -1514,6 +1520,7 @@ mod tests {
 
             let normal = TextRun {
                 len: 0,
+                letter_spacing: Default::default(),
                 font: font("Helvetica"),
                 color: Default::default(),
                 underline: Default::default(),
@@ -1521,6 +1528,7 @@ mod tests {
             };
             let bold = TextRun {
                 len: 0,
+                letter_spacing: Default::default(),
                 font: font("Helvetica").bold(),
                 ..Default::default()
             };

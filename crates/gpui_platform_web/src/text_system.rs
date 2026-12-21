@@ -405,6 +405,7 @@ impl PlatformTextSystem for WebTextSystem {
                     runs.iter()
                         .map(|run| FontRun {
                             len: run.len,
+                            letter_spacing: Default::default(),
                             font_id: self.native_font_id(run.font_id),
                         })
                         .collect(),

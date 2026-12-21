@@ -33,6 +33,7 @@ pub fn test_missing_glyph_notifications() -> Result<(), JsValue> {
     let text = "A界😀👨‍👩‍👧‍👦か\u{3099}";
     let runs = [FontRun {
         len: text.len(),
+        letter_spacing: Default::default(),
         font_id,
     }];
     let layout = text_system.layout_line(text, px(24.), &runs);
@@ -67,6 +68,7 @@ pub fn test_missing_glyph_notifications() -> Result<(), JsValue> {
             px(24.),
             &[FontRun {
                 len: text.len(),
+                letter_spacing: Default::default(),
                 font_id,
             }],
         );
@@ -100,6 +102,7 @@ pub fn test_missing_glyph_notifications() -> Result<(), JsValue> {
         px(24.),
         &[FontRun {
             len: bundled.len(),
+            letter_spacing: Default::default(),
             font_id,
         }],
     );

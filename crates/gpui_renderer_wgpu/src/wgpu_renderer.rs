@@ -1527,9 +1527,21 @@ impl WgpuRendererCore {
                             .fold(0f32, |widest, backdrop| widest.max(backdrop.blur))
                             / BACKDROP_SCALE;
                         blur_passes.extend([
-                            BlurPass { direction: [0., 0.], sigma: 0., pad: 0 },
-                            BlurPass { direction: [1., 0.], sigma, pad: 0 },
-                            BlurPass { direction: [0., 1.], sigma, pad: 0 },
+                            BlurPass {
+                                direction: [0., 0.],
+                                sigma: 0.,
+                                pad: 0,
+                            },
+                            BlurPass {
+                                direction: [1., 0.],
+                                sigma,
+                                pad: 0,
+                            },
+                            BlurPass {
+                                direction: [0., 1.],
+                                sigma,
+                                pad: 0,
+                            },
                         ]);
                     }
                     _ => {}
@@ -1562,7 +1574,9 @@ impl WgpuRendererCore {
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
-        let target_view = backdrop_views.as_ref().map_or(frame_view, |views| &views.frame);
+        let target_view = backdrop_views
+            .as_ref()
+            .map_or(frame_view, |views| &views.frame);
         let depth_store = if backdrop_views.is_some() {
             wgpu::StoreOp::Store
         } else {
@@ -1847,7 +1861,12 @@ impl WgpuRendererCore {
         }
         let texture = self.create_texture_bind_group("backdrop_blurred_bind_group", blurred);
         pass.set_bind_group(2, &texture, &[]);
-        self.draw_instances(instances, &self.resources().pipelines.backdrops, range, pass);
+        self.draw_instances(
+            instances,
+            &self.resources().pipelines.backdrops,
+            range,
+            pass,
+        );
     }
 
     fn ensure_backdrop_targets(&mut self, size: Size<DevicePixels>) -> BackdropViews {

@@ -520,6 +520,7 @@ impl DirectWriteState {
                     segment_runs.push(FontRun {
                         len,
                         font_id: run.font_id,
+                        letter_spacing: run.letter_spacing,
                     });
                 }
                 remaining_bytes -= len;
@@ -1752,7 +1753,9 @@ fn apply_font_features(
 ) -> Result<()> {
     // A typography replaces DirectWrite's default features rather than adding to them, so each
     // default goes in too (kerning among them), unless `features` sets it.
-    const DEFAULTS: [&str; 10] = ["ccmp", "locl", "rlig", "liga", "clig", "calt", "kern", "mark", "mkmk", "dist"];
+    const DEFAULTS: [&str; 10] = [
+        "ccmp", "locl", "rlig", "liga", "clig", "calt", "kern", "mark", "mkmk", "dist",
+    ];
     let tag_values = features.tag_value_list();
     for tag in DEFAULTS {
         if !tag_values.iter().any(|(t, _)| t.as_str() == tag) {
@@ -1917,7 +1920,15 @@ mod tests {
                 ..Default::default()
             })?;
             for font_size in [px(12.0), px(24.0)] {
-                fonts.layout_line("abc", font_size, &[FontRun { font_id, len: 3 }]);
+                fonts.layout_line(
+                    "abc",
+                    font_size,
+                    &[FontRun {
+                        font_id,
+                        len: 3,
+                        letter_spacing: Default::default(),
+                    }],
+                );
                 entry_count += 1;
                 let interval = {
                     let state = fonts.state.read();
@@ -1931,6 +1942,7 @@ mod tests {
                         font_size,
                         &[FontRun {
                             font_id,
+                            letter_spacing: Default::default(),
                             len: text.len(),
                         }],
                     );
@@ -1982,6 +1994,7 @@ mod tests {
                         font_size,
                         &[TextRun {
                             len: 4,
+                            letter_spacing: Default::default(),
                             font: font.clone(),
                             ..Default::default()
                         }],
@@ -2019,6 +2032,7 @@ mod tests {
                             text.chars()
                                 .map(|character| TextRun {
                                     len: character.len_utf8(),
+                                    letter_spacing: Default::default(),
                                     font: font.clone(),
                                     ..Default::default()
                                 })
@@ -2026,6 +2040,7 @@ mod tests {
                         } else {
                             vec![TextRun {
                                 len: text.len(),
+                                letter_spacing: Default::default(),
                                 font: font.clone(),
                                 ..Default::default()
                             }]
@@ -2040,6 +2055,7 @@ mod tests {
                             } else {
                                 let character_run = TextRun {
                                     len: character.len_utf8(),
+                                    letter_spacing: Default::default(),
                                     font: font.clone(),
                                     ..Default::default()
                                 };
@@ -2106,6 +2122,7 @@ mod tests {
                         font_size,
                         &[TextRun {
                             len: 4,
+                            letter_spacing: Default::default(),
                             font: initial_font.clone(),
                             ..Default::default()
                         }],
@@ -2118,6 +2135,7 @@ mod tests {
                         font_size,
                         &[TextRun {
                             len: 1,
+                            letter_spacing: Default::default(),
                             font: other_font.clone(),
                             ..Default::default()
                         }],
@@ -2131,11 +2149,13 @@ mod tests {
                         &[
                             TextRun {
                                 len: 1,
+                                letter_spacing: Default::default(),
                                 font: initial_font.clone(),
                                 ..Default::default()
                             },
                             TextRun {
                                 len: text.len() - 1,
+                                letter_spacing: Default::default(),
                                 font: other_font.clone(),
                                 ..Default::default()
                             },
@@ -2188,6 +2208,7 @@ mod tests {
             for multiple_fonts in [false, true] {
                 let mut runs = vec![TextRun {
                     len: text.len(),
+                    letter_spacing: Default::default(),
                     font: font.clone(),
                     ..Default::default()
                 }];
@@ -2198,6 +2219,7 @@ mod tests {
                     bold_font.weight = FontWeight::BOLD;
                     runs.push(TextRun {
                         len: text.len() - first_len,
+                        letter_spacing: Default::default(),
                         font: bold_font,
                         ..Default::default()
                     });
@@ -2300,7 +2322,11 @@ mod tests {
         for lengths in [&[text.len()][..], &["aא".len(), "בb".len()]] {
             let runs: Vec<_> = lengths
                 .iter()
-                .map(|&len| FontRun { len, font_id })
+                .map(|&len| FontRun {
+                    len,
+                    font_id,
+                    letter_spacing: Default::default(),
+                })
                 .collect();
             let layout = system.layout_line(text, px(16.), &runs);
             let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
@@ -2328,6 +2354,7 @@ mod tests {
                 px(16.),
                 &[FontRun {
                     font_id,
+                    letter_spacing: Default::default(),
                     len: text.len(),
                 }],
             )
@@ -2372,7 +2399,15 @@ mod tests {
         })?;
         let font_size = px(16.0);
         let tab_interval = platform_text_system
-            .layout_line("    ", font_size, &[FontRun { font_id, len: 4 }])
+            .layout_line(
+                "    ",
+                font_size,
+                &[FontRun {
+                    font_id,
+                    len: 4,
+                    letter_spacing: Default::default(),
+                }],
+            )
             .width;
         // Each case lists the logical character positions in left-to-right visual
         // order. Lines have a left-to-right base direction.
@@ -2389,6 +2424,7 @@ mod tests {
                 font_size,
                 &[FontRun {
                     len: text.len(),
+                    letter_spacing: Default::default(),
                     font_id,
                 }],
             );

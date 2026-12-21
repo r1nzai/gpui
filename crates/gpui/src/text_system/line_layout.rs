@@ -912,6 +912,7 @@ impl LineLayoutCache {
             let mut layout = self
                 .platform_text_system
                 .layout_line(&text, font_size, runs);
+            apply_letter_spacing(&mut layout, runs);
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
@@ -986,6 +987,60 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
 pub struct FontRun {
     pub len: usize,
     pub font_id: FontId,
+    pub letter_spacing: LetterSpacing,
+}
+
+/// Space added after each character, in ems of the font size, as CSS's `letter-spacing`.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+pub struct LetterSpacing(pub f32);
+
+impl Eq for LetterSpacing {}
+
+impl std::hash::Hash for LetterSpacing {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+// After each glyph, as CSS adds it after each character (the last one too).
+fn apply_letter_spacing(layout: &mut LineLayout, runs: &[FontRun]) {
+    if runs.iter().all(|run| run.letter_spacing.0 == 0.) {
+        return;
+    }
+    let mut ends = runs.iter().scan(0, |end, run| {
+        *end += run.len;
+        Some((*end, layout.font_size * run.letter_spacing.0))
+    });
+    let mut current = ends.next();
+    let mut offset = px(0.);
+    for run in layout.runs.iter_mut() {
+        let spacing: Vec<Pixels> = run
+            .glyphs
+            .iter()
+            .map(|glyph| {
+                while let Some((end, _)) = current
+                    && glyph.index >= end
+                {
+                    current = ends.next();
+                }
+                current.map_or(px(0.), |(_, spacing)| spacing)
+            })
+            .collect();
+        for (position, spacing) in run.glyphs.positions_mut().zip(spacing) {
+            position.x += offset;
+            offset += spacing;
+        }
+    }
+    layout.width += offset;
 }
 
 trait AsCacheKeyRef {
@@ -1076,6 +1131,7 @@ mod tests {
         let text = SharedString::from("let value = compute_something(argument_one, argument_two);");
         let runs = [TextRun {
             len: text.len(),
+            letter_spacing: Default::default(),
             font: font(".ZedMono"),
             ..Default::default()
         }];
@@ -1093,6 +1149,7 @@ mod tests {
         let shape = |text: &'static str| {
             let runs = [TextRun {
                 len: text.len(),
+                letter_spacing: Default::default(),
                 font: font(".ZedMono"),
                 ..Default::default()
             }];
@@ -1357,6 +1414,7 @@ mod tests {
     fn test_wrap_ignores_the_sign_of_a_zero_wrap_width_in_the_cache() {
         let runs = [FontRun {
             len: 2,
+            letter_spacing: Default::default(),
             font_id: FontId(1),
         }];
 
@@ -1375,6 +1433,7 @@ mod tests {
         let text = "one two three four five six";
         let runs = [FontRun {
             len: text.len(),
+            letter_spacing: Default::default(),
             font_id: FontId(1),
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());

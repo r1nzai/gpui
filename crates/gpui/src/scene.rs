@@ -49,8 +49,6 @@ struct Layer {
     has_native_view: bool,
 }
 
-
-
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -247,9 +245,11 @@ impl Scene {
                 _ => layer.primitives.push(index..index + 1),
             }
         } else {
-            let order =
-                self.primitive_bounds
-                    .insert(primitive.order_bounds(), kind, kind.max_shared_kind());
+            let order = self.primitive_bounds.insert(
+                primitive.order_bounds(),
+                kind,
+                kind.max_shared_kind(),
+            );
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations

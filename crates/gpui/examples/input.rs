@@ -518,6 +518,7 @@ impl Element for TextElement {
 
         let run = TextRun {
             len: display_text.len(),
+            letter_spacing: Default::default(),
             font: style.font(),
             color: text_color,
             background_color: None,
@@ -528,10 +529,12 @@ impl Element for TextElement {
             vec![
                 TextRun {
                     len: marked_range.start,
+                    letter_spacing: Default::default(),
                     ..run.clone()
                 },
                 TextRun {
                     len: marked_range.end - marked_range.start,
+                    letter_spacing: Default::default(),
                     underline: Some(UnderlineStyle {
                         color: Some(run.color),
                         thickness: px(1.0),
@@ -541,6 +544,7 @@ impl Element for TextElement {
                 },
                 TextRun {
                     len: display_text.len() - marked_range.end,
+                    letter_spacing: Default::default(),
                     ..run
                 },
             ]

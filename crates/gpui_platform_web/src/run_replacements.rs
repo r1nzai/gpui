@@ -254,6 +254,7 @@ mod tests {
             text,
             &[FontRun {
                 len: text.len(),
+                letter_spacing: Default::default(),
                 font_id: FontId(7),
             }],
             &layout,
@@ -291,10 +292,12 @@ mod tests {
         let mut font_runs = [
             FontRun {
                 len: 3,
+                letter_spacing: Default::default(),
                 font_id: FontId(7),
             },
             FontRun {
                 len: 3,
+                letter_spacing: Default::default(),
                 font_id: FontId(7),
             },
         ];
@@ -327,6 +330,7 @@ mod tests {
             "中文",
             &[FontRun {
                 len: 6,
+                letter_spacing: Default::default(),
                 font_id: FontId(7),
             }],
             &layout,
@@ -355,6 +359,7 @@ mod tests {
         let mut layout = layout(&[1]);
         let font_runs = [FontRun {
             len: "😀".len(),
+            letter_spacing: Default::default(),
             font_id: FontId(7),
         }];
         for (id, color) in [(0, false), (1, false), (0, true), (1, true)] {

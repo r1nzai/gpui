@@ -249,6 +249,7 @@ fn paint(rectangle: &Rectangle, window: &mut Window, cx: &mut App) {
             let font_size = rectangle.bounds.size.height.clamp(px(8.), px(32.));
             let run = TextRun {
                 len: text.len(),
+                letter_spacing: Default::default(),
                 font: window.text_style().font(),
                 color: rectangle.color,
                 background_color: None,

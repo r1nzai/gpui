@@ -60,7 +60,12 @@ const UNDERLINE_DESCENT_OFFSET_FACTOR: f32 = 0.618;
 
 /// Where a line's baseline sits below its top, as Chrome places it: the font's ascent and descent
 /// rounded to whole device pixels, and half the leading rounded down onto the ascent.
-pub fn baseline_in_line(line_height: Pixels, ascent: Pixels, descent: Pixels, scale_factor: f32) -> Pixels {
+pub fn baseline_in_line(
+    line_height: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+    scale_factor: f32,
+) -> Pixels {
     let ascent = (ascent.0 * scale_factor).round();
     let descent = (descent.0 * scale_factor).round();
     let half_leading = ((line_height.0 * scale_factor - ascent - descent) / 2.).floor();
@@ -68,8 +73,14 @@ pub fn baseline_in_line(line_height: Pixels, ascent: Pixels, descent: Pixels, sc
 }
 
 /// Returns the vertical offset used to paint an underline within a line.
-pub fn underline_y_offset(line_height: Pixels, ascent: Pixels, descent: Pixels, scale_factor: f32) -> Pixels {
-    baseline_in_line(line_height, ascent, descent, scale_factor) + descent * UNDERLINE_DESCENT_OFFSET_FACTOR
+pub fn underline_y_offset(
+    line_height: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+    scale_factor: f32,
+) -> Pixels {
+    baseline_in_line(line_height, ascent, descent, scale_factor)
+        + descent * UNDERLINE_DESCENT_OFFSET_FACTOR
 }
 
 const MAX_REPORTED_MISSING_GLYPHS: usize = 1024;
@@ -433,6 +444,7 @@ impl TextSystem {
                 font_size,
                 &[FontRun {
                     len: buffer.len(),
+                    letter_spacing: Default::default(),
                     font_id,
                 }],
             )
@@ -885,6 +897,7 @@ impl WindowTextSystem {
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
+                    && run.letter_spacing == font_run.letter_spacing
                     && !decoration_changed
                 {
                     font_run.len += run_len_within_line;
@@ -892,6 +905,7 @@ impl WindowTextSystem {
                     font_runs.push(FontRun {
                         len: run_len_within_line,
                         font_id,
+                        letter_spacing: run.letter_spacing,
                     });
                 }
 
@@ -1012,6 +1026,7 @@ impl WindowTextSystem {
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && run.letter_spacing == font_run.letter_spacing
                 && !decoration_changed
             {
                 font_run.len += run.len;
@@ -1019,6 +1034,7 @@ impl WindowTextSystem {
                 font_runs.push(FontRun {
                     len: run.len,
                     font_id,
+                    letter_spacing: run.letter_spacing,
                 });
             }
         }
@@ -1036,6 +1052,7 @@ impl WindowTextSystem {
                 font_size,
                 &[FontRun {
                     len: buffer.len(),
+                    letter_spacing: Default::default(),
                     font_id,
                 }],
                 None,
@@ -1206,6 +1223,8 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// Space after each character, in ems of the font size.
+    pub letter_spacing: LetterSpacing,
 }
 
 #[cfg(all(target_os = "macos", test))]
@@ -1383,8 +1402,18 @@ impl FontMetrics {
     }
 
     /// Returns the recommended baseline offset for the given font size and line height.
-    pub fn baseline_offset(&self, font_size: Pixels, line_height: Pixels, scale_factor: f32) -> Pixels {
-        baseline_in_line(line_height, self.ascent(font_size), self.descent(font_size), scale_factor)
+    pub fn baseline_offset(
+        &self,
+        font_size: Pixels,
+        line_height: Pixels,
+        scale_factor: f32,
+    ) -> Pixels {
+        baseline_in_line(
+            line_height,
+            self.ascent(font_size),
+            self.descent(font_size),
+            scale_factor,
+        )
     }
 }
 
