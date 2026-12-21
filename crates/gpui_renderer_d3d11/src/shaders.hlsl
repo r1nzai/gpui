@@ -1344,7 +1344,8 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
 
 struct MonochromeSprite {
     uint order;
-    uint pad;
+    // The mask kind in the low 16 bits, then the animation.
+    uint mask;
     AtlasTile tile;
     Bounds bounds;
     Bounds content_mask;
@@ -1356,6 +1357,7 @@ struct MonochromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
+    nointerpolation uint is_glyph: TEXCOORD0;
     float4 clip_distance: SV_ClipDistance;
 };
 
@@ -1372,6 +1374,7 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     float4 color = hsla_to_rgba(sprite.color);
 
     MonochromeSpriteFragmentInput output;
+    output.is_glyph = (sprite.mask & 0xffff) == 0;
     output.position = device_position;
     output.tile_position = tile_position;
     output.color = color;
@@ -1429,8 +1432,10 @@ float correct_coverage(float coverage, float src) {
 
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
-    float alpha_corrected = correct_coverage(sample, canonical_channel(text_luminance(input.color.rgb)));
-    return float4(input.color.rgb, input.color.a * alpha_corrected);
+    float alpha = input.is_glyph
+        ? correct_coverage(sample, canonical_channel(text_luminance(input.color.rgb)))
+        : sample;
+    return float4(input.color.rgb, input.color.a * alpha);
 }
 
 MonochromeSpriteFragmentInput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {

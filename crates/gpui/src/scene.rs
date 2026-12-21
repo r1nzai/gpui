@@ -207,7 +207,8 @@ impl Scene {
         mut sprite: MonochromeSprite,
         mut animation: SpriteAnimation,
     ) {
-        sprite.animation = SpriteAnimationId(self.animations.len() as u32);
+        sprite.animation =
+            SpriteAnimationId(u16::try_from(self.animations.len()).unwrap_or(u16::MAX));
         animation.base_color = sprite.color;
         if let Some(target) = self.target() {
             target.insert_animated_sprite(sprite, animation);
@@ -1428,6 +1429,7 @@ impl Default for TransformationMatrix {
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
     pub order: DrawOrder,
+    pub mask: SpriteMask,
     pub animation: SpriteAnimationId,
     pub tile: AtlasTile,
     pub bounds: Bounds<ScaledPixels>,
@@ -1436,17 +1438,28 @@ pub struct MonochromeSprite {
     pub transformation: TransformationMatrix,
 }
 
+/// What a monochrome sprite's coverage is of: only a glyph's is corrected for contrast and gamma.
+///
+/// Shares a `u32` with the sprite's animation, so the shaders read it from the low 16 bits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum SpriteMask {
+    /// A glyph.
+    Glyph = 0,
+    /// A shape, such as an icon.
+    Shape = 1,
+}
+
 /// Refers to an animation of the scene a sprite is inserted into.
 ///
-/// A single `u32` so it fits the sprite's existing padding and leaves the
-/// instance layout unchanged on every backend; renderers ignore it.
+/// Renderers ignore it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct SpriteAnimationId(u32);
+pub struct SpriteAnimationId(u16);
 
 impl SpriteAnimationId {
     /// No animation.
-    pub const NONE: Self = Self(u32::MAX);
+    pub const NONE: Self = Self(u16::MAX);
 }
 
 impl Default for SpriteAnimationId {

@@ -224,6 +224,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
     match tile.texture_id.kind {
         AtlasTextureKind::Monochrome => scene.insert_primitive(MonochromeSprite {
             order: 0,
+            mask: gpui::SpriteMask::Glyph,
             animation: gpui::SpriteAnimationId::NONE,
             tile,
             bounds,

@@ -1472,7 +1472,8 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
 
 struct MonochromeSprite {
     order: u32,
-    pad: u32,
+    // The mask kind in the low 16 bits, then the animation.
+    mask: u32,
     tile: AtlasTile,
     bounds: Bounds,
     content_mask: Bounds,
@@ -1485,6 +1486,7 @@ struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) is_glyph: u32,
     @location(3) clip_distances: vec4<f32>,
 }
 
@@ -1498,6 +1500,7 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.color = hsla_to_rgba(sprite.color);
+    out.is_glyph = select(0u, 1u, (sprite.mask & 0xffffu) == 0u);
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     return out;
 }
@@ -1512,7 +1515,7 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    return blend_color(input.color, alpha_corrected);
+    return blend_color(input.color, select(sample, alpha_corrected, input.is_glyph == 1u));
 }
 
 // --- polychrome sprites --- //

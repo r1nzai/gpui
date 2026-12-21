@@ -635,14 +635,13 @@ impl TaffyLayoutEngine {
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
 
-    /// Where layout put the element's outer box, before snapping to device pixels.
-    pub fn layout_origin(&mut self, id: LayoutId, scale_factor: f32) -> Point<Pixels> {
+    /// The element's outer box as laid out, before snapping to device pixels, its origin in CSS's
+    /// layout unit, as Chrome's centring leaves it.
+    pub fn layout_bounds_unsnapped(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         self.layout_bounds(id, scale_factor);
-        let origin = self.absolute_outer_origins[&id];
-        Point::new(
-            Pixels(origin.x / scale_factor),
-            Pixels(origin.y / scale_factor),
-        )
+        let origin = self.absolute_outer_origins[&id].map(|v| (v * 64.0).floor() / 64.0);
+        let size = Size::from(self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size);
+        (Bounds { origin, size } / scale_factor).map(Pixels)
     }
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {

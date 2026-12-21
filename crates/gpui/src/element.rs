@@ -439,7 +439,7 @@ impl<E: Element> Drawable<E> {
                 }
 
                 let bounds = window.layout_bounds(layout_id);
-                window.unsnapped_offset = window.layout_origin_unsnapped(layout_id) - bounds.origin;
+                window.unsnapped_bounds = window.layout_bounds_unsnapped(layout_id);
                 let mut pushed_a11y_node = false;
                 if window.a11y.is_active() {
                     if let Some(global_id) = global_id.as_ref() {

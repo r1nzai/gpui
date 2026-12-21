@@ -20,12 +20,13 @@ use crate::{
     PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
     RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
-    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
-    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    SpriteAnimation, SpriteAnimationId, SpriteMask, StrikethroughStyle, Style, SubpixelSprite,
+    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
+    prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1539,8 +1540,8 @@ pub struct Window {
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
-    /// How far the element being prepainted lies from its snapped bounds: text paints there.
-    pub(crate) unsnapped_offset: Point<Pixels>,
+    /// The bounds of the element being prepainted, before they snapped: text paints there.
+    pub(crate) unsnapped_bounds: Bounds<Pixels>,
     /// Painting the text of an element with `background-clip: text`: only the text's shape
     /// counts, so it is drawn as Blink draws it there, opaque black and without shadows.
     pub(crate) painting_text_clip: bool,
@@ -2752,7 +2753,7 @@ impl Window {
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
-            unsnapped_offset: Point::default(),
+            unsnapped_bounds: Bounds::default(),
             painting_text_clip: false,
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
@@ -5824,7 +5825,8 @@ impl Window {
         let glyph_origin = origin.scale(scale_factor);
 
         let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
+            // Halves round up, as Skia places glyphs.
+            (glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32 + 0.5).floor()
                 / SUBPIXEL_VARIANTS_X as f32,
             round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
                 / SUBPIXEL_VARIANTS_Y as f32,
@@ -5870,6 +5872,7 @@ impl Window {
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
                     order: 0,
+                    mask: SpriteMask::Glyph,
                     animation: SpriteAnimationId::NONE,
                     bounds,
                     content_mask,
@@ -5996,11 +5999,17 @@ impl Window {
         let element_opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
 
+        // Drawn as it is, it's rasterized pixel for pixel, as Skia draws it: strokes of a pixel or
+        // less are hairlines, lighter where they slant. Only one that turns or scales needs more
+        // pixels to sample from.
+        let as_is = animation.is_none() && transformation == TransformationMatrix::unit();
+        let smoothing = if as_is { 1. } else { SMOOTH_SVG_SCALE_FACTOR };
+
         let params = RenderSvgParams {
             path,
-            size: bounds.size.map(|pixels| {
-                DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32)
-            }),
+            size: bounds
+                .size
+                .map(|pixels| DevicePixels::from((pixels.0 * smoothing).ceil() as i32)),
         };
 
         let Some(tile) =
@@ -6019,13 +6028,13 @@ impl Window {
         let svg_bounds = Bounds {
             origin: bounds.center()
                 - Point::new(
-                    ScaledPixels(tile.bounds.size.width.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
-                    ScaledPixels(tile.bounds.size.height.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
+                    ScaledPixels(tile.bounds.size.width.0 as f32 / smoothing / 2.),
+                    ScaledPixels(tile.bounds.size.height.0 as f32 / smoothing / 2.),
                 ),
             size: tile
                 .bounds
                 .size
-                .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR)),
+                .map(|value| ScaledPixels(value.0 as f32 / smoothing)),
         };
         let final_bounds = svg_bounds
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
@@ -6033,6 +6042,7 @@ impl Window {
 
         let sprite = MonochromeSprite {
             order: 0,
+            mask: SpriteMask::Shape,
             animation: SpriteAnimationId::NONE,
             bounds: final_bounds,
             content_mask,
@@ -6402,22 +6412,23 @@ impl Window {
         self.layout_engine = Some(layout_engine);
     }
 
+    /// Where layout put the element, before its edges snap to device pixels: CSS paints text
+    /// there, where boxes snap.
+    pub(crate) fn layout_bounds_unsnapped(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
+        let scale_factor = self.scale_factor();
+        let mut bounds = self
+            .layout_engine
+            .as_mut()
+            .unwrap()
+            .layout_bounds_unsnapped(layout_id, scale_factor);
+        bounds.origin += self.element_offset();
+        bounds
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
-    /// This method should only be called as part of element drawing.
-    /// Where layout put the element, before its edges snap to device pixels: CSS paints text
-    /// there, where boxes snap.
-    pub(crate) fn layout_origin_unsnapped(&mut self, layout_id: LayoutId) -> Point<Pixels> {
-        let scale_factor = self.scale_factor();
-        self.layout_engine
-            .as_mut()
-            .unwrap()
-            .layout_origin(layout_id, scale_factor)
-            + self.element_offset()
-    }
-
-    /// The bounds the layout gave `layout_id`, in window coordinates. Only during prepaint.
+    /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
         self.invalidator.debug_assert_prepaint();
 
