@@ -14,12 +14,16 @@ use windows::{
         Foundation::*,
         Globalization::GetUserDefaultLocaleName,
         Graphics::{
+            Direct2D::{Common::*, *},
             DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::{
                 GetMonitorInfoW, HMONITOR, LOGFONTW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW,
                 MonitorFromWindow,
             },
+            Imaging::*,
         },
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         System::SystemServices::LOCALE_NAME_MAX_LENGTH,
         UI::WindowsAndMessaging::*,
     },
@@ -946,7 +950,9 @@ impl DirectWriteState {
         }
 
         let bitmap_data = if params.is_emoji {
-            if let Ok(color) = self.rasterize_color(components, params, glyph_bounds) {
+            if let Some(painted) = self.paint_color(params, glyph_bounds) {
+                painted
+            } else if let Ok(color) = self.rasterize_color(components, params, glyph_bounds) {
                 color
             } else {
                 let monochrome = self.rasterize_monochrome(components, params, glyph_bounds)?;
@@ -1025,6 +1031,23 @@ impl DirectWriteState {
         }
 
         Ok(bitmap_data)
+    }
+
+    /// The glyph as its font paints it, gradients and all (COLRv1), where Windows can: from 11's
+    /// 22H2 on. Flat layers otherwise.
+    fn paint_color(
+        &self,
+        params: &RenderGlyphParams,
+        glyph_bounds: Bounds<DevicePixels>,
+    ) -> Option<Vec<u8>> {
+        COLOR_PAINTER.with(|painter| {
+            let painter = painter.as_ref()?;
+            self.with_glyph_run(params, |glyph_run, origin| {
+                painter.paint(glyph_run, origin, glyph_bounds)
+            })
+            .context("Failed to paint a color glyph")
+            .log_err()
+        })
     }
 
     fn rasterize_color(
@@ -1133,6 +1156,103 @@ impl DirectWriteState {
             &components.locale,
         ));
         result
+    }
+}
+
+thread_local! {
+    static COLOR_PAINTER: Option<ColorPainter> = ColorPainter::new().ok();
+}
+
+/// Direct2D, drawing into memory.
+struct ColorPainter {
+    direct2d: ID2D1Factory,
+    imaging: IWICImagingFactory,
+}
+
+impl ColorPainter {
+    fn new() -> Result<Self> {
+        let painter = unsafe {
+            Self {
+                direct2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+                imaging: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?,
+            }
+        };
+        painter.target(size(DevicePixels(1), DevicePixels(1)))?;
+        Ok(painter)
+    }
+
+    fn target(&self, size: Size<DevicePixels>) -> Result<(IWICBitmap, ID2D1DeviceContext7)> {
+        unsafe {
+            let bitmap = self.imaging.CreateBitmap(
+                size.width.0 as u32,
+                size.height.0 as u32,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            let target = self.direct2d.CreateWicBitmapRenderTarget(
+                &bitmap,
+                &D2D1_RENDER_TARGET_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                },
+            )?;
+            Ok((bitmap, target.cast()?))
+        }
+    }
+
+    /// Straight BGRA.
+    fn paint(
+        &self,
+        glyph_run: &DWRITE_GLYPH_RUN,
+        origin: Vector2,
+        bounds: Bounds<DevicePixels>,
+    ) -> Result<Vec<u8>> {
+        let (bitmap, target) = self.target(bounds.size)?;
+        let origin = Vector2 {
+            X: origin.X - bounds.origin.x.0 as f32,
+            Y: origin.Y - bounds.origin.y.0 as f32,
+        };
+        let stride = bounds.size.width.0 as u32 * 4;
+        let mut pixels = vec![0u8; stride as usize * bounds.size.height.0 as usize];
+        unsafe {
+            let black = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            target.BeginDraw();
+            target.Clear(None);
+            target.DrawGlyphRunWithColorSupport(
+                origin,
+                glyph_run,
+                None,
+                &black,
+                None,
+                0,
+                DWRITE_MEASURING_MODE_NATURAL,
+                D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT,
+            );
+            target.EndDraw(None, None)?;
+            bitmap.CopyPixels(std::ptr::null(), stride, &mut pixels)?;
+        }
+        for pixel in pixels.chunks_exact_mut(4) {
+            let alpha = pixel[3] as u32;
+            if alpha > 0 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((*channel as u32 * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+        Ok(pixels)
     }
 }
 

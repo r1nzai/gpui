@@ -5399,6 +5399,7 @@ impl Window {
                 continue;
             }
             let blur_radius = shadow.blur_radius.scale(scale_factor);
+            let shape_corner_radii = corner_radii.map(|r| spread_radius(*r, shadow.spread_radius));
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
                 blur_radius,
@@ -5408,7 +5409,7 @@ impl Window {
                 corner_radii: corner_radii.scale(scale_factor),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: corner_radii.scale(scale_factor),
+                shape_corner_radii: shape_corner_radii.scale(scale_factor),
                 element_bounds: self.snap_bounds(bounds),
                 inset: false.into(),
                 pad: 0,
@@ -9131,6 +9132,19 @@ pub struct LayerTilt {
     pub perspective: Pixels,
 }
 
+/// The radius of a corner `spread` out from one of `radius`: as much more, but a square corner
+/// stays square, and nearly so for a small one.
+///
+/// <https://drafts.csswg.org/css-backgrounds/#shadow-shape>
+fn spread_radius(radius: Pixels, spread: Pixels) -> Pixels {
+    let share = if spread > radius {
+        1. - (1. - radius / spread).powi(3)
+    } else {
+        1.
+    };
+    (radius + spread * share).max(Pixels::ZERO)
+}
+
 /// A box blurring what's behind it, as CSS's `backdrop-filter: blur() saturate()`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackdropStyle {
@@ -9302,6 +9316,16 @@ mod tests {
         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
+
+    #[test]
+    fn a_shadows_corners_grow_with_its_spread() {
+        let grown = |radius: f32, spread: f32| super::spread_radius(px(radius), px(spread));
+        assert_eq!(grown(12., 4.), px(16.));
+        assert_eq!(grown(0., 4.), px(0.));
+        assert_eq!(grown(2., 4.), px(2. + 4. * 0.875));
+        assert_eq!(grown(10., -4.), px(6.));
+        assert_eq!(grown(2., -4.), px(0.));
+    }
 
     #[test]
     fn a_tilted_layer_leans_about_its_origin() {
