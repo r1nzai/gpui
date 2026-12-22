@@ -1405,6 +1405,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Sets what this element is called in place of its role's name, such as "slide".
+    fn aria_role_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.interactivity().aria.role_description = Some(description.into());
+        self
+    }
+
     /// Changes in this element are announced: at once when assertive, else in turn.
     fn aria_live(mut self, live: accesskit::Live) -> Self {
         self.interactivity().aria.live = Some(live);
@@ -2257,6 +2263,7 @@ pub(crate) struct AriaProperties {
     pub(crate) busy: bool,
     pub(crate) current: bool,
     pub(crate) keyshortcuts: Option<SharedString>,
+    pub(crate) role_description: Option<SharedString>,
     pub(crate) selected: Option<bool>,
     pub(crate) sort: Option<accesskit::SortDirection>,
     pub(crate) expanded: Option<bool>,
@@ -3779,6 +3786,9 @@ impl Interactivity {
         }
         if let Some(description) = &self.aria.description {
             node.set_description(description.to_string());
+        }
+        if let Some(description) = &self.aria.role_description {
+            node.set_role_description(description.to_string());
         }
         if let Some(keyshortcuts) = &self.aria.keyshortcuts {
             node.set_keyboard_shortcut(keyshortcuts.to_string());
