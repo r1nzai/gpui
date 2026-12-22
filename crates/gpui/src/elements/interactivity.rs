@@ -2292,10 +2292,19 @@ impl Interactivity {
                                 } else {
                                     false
                                 };
+                            // Only what's inside it can ask it to scroll.
+                            let asked_outside = self
+                                .scroll_offset
+                                .is_some()
+                                .then(|| window.requested_autoscroll.take())
+                                .flatten();
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
                             self.reveal_requested(bounds, &style, window);
+                            if asked_outside.is_some() {
+                                window.requested_autoscroll = asked_outside;
+                            }
                             if pushed_group {
                                 window.prepaint_group_hover.pop();
                             }
@@ -6238,6 +6247,48 @@ mod tests {
         assert_eq!(focus(3), px(-60.), "just far enough down");
         assert_eq!(focus(2), px(-60.));
         assert_eq!(focus(0), px(0.), "and back up");
+    }
+
+    #[gpui::test]
+    fn focus_scrolls_only_what_it_is_in(cx: &mut TestAppContext) {
+        struct Lists([(ScrollHandle, Vec<FocusHandle>); 2]);
+        impl Render for Lists {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .children(self.0.iter().enumerate().map(|(i, (handle, rows))| {
+                        div()
+                            .id(i)
+                            .mt(px(100. - 100. * i as f32))
+                            .size(px(100.))
+                            .overflow_y_scroll()
+                            .track_scroll(handle)
+                            .children(
+                                rows.iter()
+                                    .map(|row| div().h(px(50.)).flex_none().track_focus(row)),
+                            )
+                    }))
+            }
+        }
+
+        let handles = [ScrollHandle::new(), ScrollHandle::new()];
+        let (view, mut cx) = cx.add_window_view(|_, cx| {
+            Lists(
+                handles
+                    .clone()
+                    .map(|handle| (handle, (0..6).map(|_| cx.focus_handle()).collect())),
+            )
+        });
+        cx.run_until_parked_with_frame();
+        cx.simulate_keystrokes("a");
+        cx.update(|window, cx| {
+            let row = view.read(cx).0[0].1[3].clone();
+            window.focus(&row, cx);
+        });
+        for _ in 0..3 {
+            cx.run_until_parked_with_frame();
+        }
+        assert_eq!(handles.map(|handle| handle.offset().y), [px(-100.), px(0.)]);
     }
 
     #[gpui::test]

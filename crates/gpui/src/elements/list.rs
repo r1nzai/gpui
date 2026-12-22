@@ -1622,6 +1622,7 @@ impl Element for List {
             state.measuring_behavior.reset();
         }
 
+        let asked_outside = window.take_autoscroll();
         let mut autoscroll = true;
         let layout = loop {
             match state.prepaint_items(
@@ -1639,6 +1640,10 @@ impl Element for List {
                 }
             }
         };
+
+        if asked_outside.is_some() {
+            window.requested_autoscroll = asked_outside;
+        }
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);

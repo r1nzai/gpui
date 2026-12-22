@@ -2456,14 +2456,22 @@ impl Window {
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        // The innermost is painted last.
-                        window
-                            .rendered_frame
-                            .window_control_hitboxes
-                            .iter()
-                            .rev()
-                            .find(|(_, hitbox)| window.mouse_hit_test.ids.contains(hitbox))
-                            .and_then(|(area, _)| *area)
+                        // The innermost is painted last. What takes presses keeps them from
+                        // moving the window, but a button can still be the maximize one.
+                        let mut takes_presses = false;
+                        for (area, hitbox) in
+                            window.rendered_frame.window_control_hitboxes.iter().rev()
+                        {
+                            if !window.mouse_hit_test.ids.contains(hitbox) {
+                                continue;
+                            }
+                            match area {
+                                None => takes_presses = true,
+                                Some(WindowControlArea::Drag) if takes_presses => return None,
+                                Some(area) => return Some(*area),
+                            }
+                        }
+                        None
                     })
                     .with_context(|| {
                         format!(
@@ -13337,6 +13345,12 @@ mod tests {
                             .window_control_area(WindowControlArea::Close),
                     )
                     .child(div().size(px(20.)).hover(|style| style))
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .window_control_area(WindowControlArea::Max)
+                            .child(div().id("max").size_full().on_click(|_, _, _| {})),
+                    )
             }
         }
 
@@ -13353,6 +13367,7 @@ mod tests {
         assert_eq!(at(10.), None);
         assert_eq!(at(30.), Some(WindowControlArea::Close));
         assert_eq!(at(50.), Some(WindowControlArea::Drag));
+        assert_eq!(at(70.), Some(WindowControlArea::Max));
         assert_eq!(at(90.), Some(WindowControlArea::Drag));
     }
 
