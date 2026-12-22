@@ -810,9 +810,11 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
             // used by browsers, but also avoids dashes from different segments
             // overlapping when dash size is smaller than the border width.
             //
-            // Dash pattern: (2 * border width) dash, (1 * border width) gap
-            let dash_length_per_width = 2.0;
-            let dash_gap_per_width = 1.0;
+            // Dash pattern: (2 * border width) dash, (1 * border width) gap, and
+            // for borders thinner than 3px, (3 * border width) and (2 * border width).
+            let thin_dashes = max(max(quad.border_widths.top, quad.border_widths.right), max(quad.border_widths.bottom, quad.border_widths.left)) < 3.0;
+            let dash_length_per_width = select(2.0, 3.0, thin_dashes);
+            let dash_gap_per_width = select(1.0, 2.0, thin_dashes);
             let dash_period_per_width = dash_length_per_width + dash_gap_per_width;
 
             // Since the dash size is determined by border width, the density of

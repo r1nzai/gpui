@@ -156,6 +156,7 @@ pub use pollster::block_on;
 
 pub(crate) use arena::*;
 pub(crate) use platform_scheduler::PlatformScheduler;
+pub use tab_stop::RovingStep;
 pub(crate) use tab_stop::*;
 
 use std::{any::Any, future::Future};

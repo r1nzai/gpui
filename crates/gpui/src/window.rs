@@ -19,14 +19,14 @@ use crate::{
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Radians, Render,
     RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
-    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
-    SharedString, Size, SpriteAnimation, SpriteAnimationId, SpriteMask, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
-    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
-    prelude::*, px, rems, size, transparent_black,
+    RovingStep, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
+    Scene, Shadow, SharedString, Size, SpriteAnimation, SpriteAnimationId, SpriteMask,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
+    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -73,6 +73,7 @@ use uuid::Uuid;
 
 pub(crate) mod a11y;
 mod native_view;
+mod painted;
 mod prompts;
 mod view_transition;
 
@@ -87,6 +88,7 @@ use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
 };
+pub use painted::Painted;
 pub use prompts::*;
 use view_transition::ViewTransition;
 pub use view_transition::Water;
@@ -1574,6 +1576,7 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    frames_drawn: usize,
     view_transition: Option<ViewTransition>,
     view_transition_id: usize,
     /// How many times [`App::skip_transitions`] had been called when the last frame was drawn.
@@ -2788,6 +2791,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            frames_drawn: 0,
             view_transition: None,
             view_transition_id: 0,
             transitions_skipped: 0,
@@ -3137,6 +3141,19 @@ impl Window {
 
     pub(crate) fn set_focus_bounds(&mut self, handle: &FocusHandle, bounds: Bounds<Pixels>) {
         self.focus_bounds.insert(handle.id, bounds);
+    }
+
+    /// Moves the focus within the innermost roving group around it: see
+    /// [`Self::with_roving_group`]. Returns whether it's in one.
+    pub fn rove(&mut self, step: RovingStep, cx: &mut App) -> bool {
+        let Some(focused) = self.focus else {
+            return false;
+        };
+        let Some(to) = self.rendered_frame.tab_stops.rove(&focused, step) else {
+            return false;
+        };
+        self.focus(&to, cx);
+        true
     }
 
     /// Move focus to previous tab stop.
@@ -4255,6 +4272,7 @@ impl Window {
             }
         }
         let captured = self.capture_still();
+        self.frames_drawn += 1;
         self.skipping_transitions =
             self.in_view_transition() || self.transitions_skipped != cx.transitions_skipped;
         self.transitions_skipped = cx.transitions_skipped;
@@ -5328,6 +5346,24 @@ impl Window {
             );
             result
         }
+    }
+
+    /// Paints `f` as a group that Tab enters once: at the tab stop in it that has the focus, else
+    /// at `last`, else at the first. [`Self::rove`] moves through the rest. Returns the one it's
+    /// entered at, to pass as `last` in the next frame.
+    pub fn with_roving_group<R>(
+        &mut self,
+        last: Option<&FocusHandle>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, Option<FocusHandle>) {
+        let start = self.next_frame.tab_stops.begin_roving();
+        let result = f(self);
+        let preferred = [self.focus, last.map(|last| last.id)];
+        let stop = self
+            .next_frame
+            .tab_stops
+            .end_roving(start, preferred.into_iter().flatten());
+        (result, stop)
     }
 
     /// Executes the given closure within the context of a tab group.

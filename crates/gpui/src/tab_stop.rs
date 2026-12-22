@@ -24,6 +24,21 @@ pub enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
     GroupEnd,
+    /// The last operations, this many, were a group with one tab stop, this one.
+    Roving(usize, Option<FocusId>),
+}
+
+/// Where the focus goes in a roving group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RovingStep {
+    /// The one after, round to the first.
+    Next,
+    /// The one before, round to the last.
+    Previous,
+    /// The first.
+    First,
+    /// The last.
+    Last,
 }
 
 impl TabStopOperation {
@@ -51,6 +66,9 @@ struct TabStopNode {
 
     /// Whether this node is a tab stop
     tab_stop: bool,
+
+    /// The roving group it's in, by where that starts in the insertion history.
+    roving: Option<usize>,
 }
 
 impl Ord for TabStopNode {
@@ -78,6 +96,7 @@ impl TabStopMap {
         self.nodes.push(TabStopNode {
             node_insertion_index: self.insertion_history.len() - 1,
             tab_stop: focus_handle.tab_stop,
+            roving: None,
             path,
         });
     }
@@ -126,6 +145,68 @@ impl TabStopMap {
         self.focus_handle_for_order(node)
     }
 
+    pub fn begin_roving(&mut self) -> usize {
+        self.insertion_history.len()
+    }
+
+    /// Leaves one tab stop among those inserted since `start`: the first of `preferred` that is
+    /// one, else the first.
+    pub fn end_roving(
+        &mut self,
+        start: usize,
+        preferred: impl IntoIterator<Item = FocusId>,
+    ) -> Option<FocusHandle> {
+        let is_member = |node: &&TabStopNode| node.node_insertion_index >= start && node.tab_stop;
+        let members: Vec<FocusHandle> = self
+            .nodes
+            .iter()
+            .filter(is_member)
+            .filter_map(|node| self.focus_handle_for_order(node))
+            .collect();
+        let stop = preferred
+            .into_iter()
+            .find_map(|id| members.iter().find(|member| member.id == id))
+            .or(members.first())
+            .cloned();
+        self.rove_in(start, stop.as_ref().map(|stop| stop.id));
+        stop
+    }
+
+    fn rove_in(&mut self, start: usize, stop: Option<FocusId>) {
+        let count = self.insertion_history.len() - start;
+        for node in &mut self.nodes {
+            if node.node_insertion_index >= start && node.tab_stop {
+                node.roving = Some(start);
+                let TabStopOperation::Insert(handle) =
+                    &self.insertion_history[node.node_insertion_index]
+                else {
+                    continue;
+                };
+                node.tab_stop = Some(handle.id) == stop;
+            }
+        }
+        self.insertion_history
+            .push(TabStopOperation::Roving(count, stop));
+    }
+
+    /// Where `step` goes from `focused` in its roving group.
+    pub fn rove(&mut self, focused: &FocusId, step: RovingStep) -> Option<FocusHandle> {
+        self.ensure_sorted();
+        let at = *self.by_id.get(focused)?;
+        let group = self.nodes.get(at)?.roving?;
+        let members: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| self.nodes[i].roving == Some(group))
+            .collect();
+        let i = members.iter().position(|&i| i == at)?;
+        let to = match step {
+            RovingStep::Next => (i + 1) % members.len(),
+            RovingStep::Previous => (i + members.len() - 1) % members.len(),
+            RovingStep::First => 0,
+            RovingStep::Last => members.len() - 1,
+        };
+        self.focus_handle_for_order(&self.nodes[members[to]])
+    }
+
     fn ensure_sorted(&mut self) {
         if self.sorted {
             return;
@@ -156,6 +237,9 @@ impl TabStopMap {
                 TabStopOperation::Insert(focus_handle) => self.insert(focus_handle),
                 TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
                 TabStopOperation::GroupEnd => self.end_group(),
+                TabStopOperation::Roving(count, stop) => {
+                    self.rove_in(self.insertion_history.len() - count, *stop)
+                }
             }
         }
     }
@@ -298,6 +382,37 @@ mod tests {
         tab_index_map.insert(&tab_non_stop_0);
         let result = tab_index_map.next(Some(&tab_stop_0.id)).unwrap();
         assert_eq!(result.id, tab_stop_2.id);
+    }
+
+    #[test]
+    fn a_roving_group_is_one_tab_stop() {
+        use super::RovingStep;
+        let focus_map = Arc::new(RwLock::new(FocusMap::default()));
+        let handles: Vec<_> = (0..5)
+            .map(|_| FocusHandle::new(&focus_map).tab_stop(true))
+            .collect();
+        let id = |i: usize| handles[i].id;
+        let mut map = TabStopMap::default();
+        map.insert(&handles[0]);
+        let start = map.begin_roving();
+        handles[1..4].iter().for_each(|h| map.insert(h));
+        assert_eq!(map.end_roving(start, [id(2)]).unwrap().id, id(2));
+        map.insert(&handles[4]);
+
+        let mut replayed = TabStopMap::default();
+        replayed.replay(&map.insertion_history);
+        for map in [&mut map, &mut replayed] {
+            assert_eq!(map.next(Some(&id(0))).unwrap().id, id(2));
+            assert_eq!(map.next(Some(&id(2))).unwrap().id, id(4));
+            assert_eq!(map.prev(Some(&id(4))).unwrap().id, id(2));
+            let mut rove = |from, step| map.rove(&id(from), step).map(|h| h.id);
+            assert_eq!(rove(2, RovingStep::Next), Some(id(3)));
+            assert_eq!(rove(3, RovingStep::Next), Some(id(1)));
+            assert_eq!(rove(1, RovingStep::Previous), Some(id(3)));
+            assert_eq!(rove(3, RovingStep::First), Some(id(1)));
+            assert_eq!(rove(1, RovingStep::Last), Some(id(3)));
+            assert_eq!(rove(0, RovingStep::Next), None);
+        }
     }
 
     #[must_use]

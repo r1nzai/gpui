@@ -749,9 +749,11 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
             // used by browsers, but also avoids dashes from different segments
             // overlapping when dash size is smaller than the border width.
             //
-            // Dash pattern: (2 * border width) dash, (1 * border width) gap
-            const float dash_length_per_width = 2.0;
-            const float dash_gap_per_width = 1.0;
+            // Dash pattern: (2 * border width) dash, (1 * border width) gap, and
+            // for borders thinner than 3px, (3 * border width) and (2 * border width).
+            const bool thin_dashes = max(max(quad.border_widths.top, quad.border_widths.right), max(quad.border_widths.bottom, quad.border_widths.left)) < 3.0;
+            const float dash_length_per_width = thin_dashes ? 3.0 : 2.0;
+            const float dash_gap_per_width = thin_dashes ? 2.0 : 1.0;
             const float dash_period_per_width = dash_length_per_width + dash_gap_per_width;
 
             // Since the dash size is determined by border width, the density of
