@@ -6148,7 +6148,7 @@ impl Transition {
         now: Instant,
         window: &Window,
     ) -> Style {
-        let Some(state) = state else {
+        let Some(state) = state.as_mut().filter(|_| !window.skipping_transitions) else {
             *state = Some(Box::new(TransitionState {
                 from: target.clone(),
                 to: target.clone(),

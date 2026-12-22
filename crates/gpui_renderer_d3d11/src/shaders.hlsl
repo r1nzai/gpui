@@ -1664,7 +1664,7 @@ struct LayerComposite {
     Bounds content_mask;
     TransformationMatrix transformation;
     float opacity;
-    // 1u: masked by t_layer_mask; 2u: has a shadow in t_layer_shadow; 4u: masked by mask_background.
+    // 1u: masked by t_layer_mask; 2u: has a shadow in t_layer_shadow; 4u: masked by mask_background; 8u: under water.
     uint flags;
     Hsla shadow_color;
     float2 shadow_offset;
@@ -1673,6 +1673,16 @@ struct LayerComposite {
     float2 perspective;
     uint pad0;
     uint pad1;
+    // The drop's place, the edge's distance, 1 going out or -1 in.
+    float4 water_place;
+    // Seconds, the waves' phase, the ripples' height, the sheen's strength.
+    float4 water_play;
+    // The first's w is the scale factor.
+    float4 aurora0;
+    float4 aurora1;
+    float4 aurora2;
+    Bounds water_area;
+    Corners water_radii;
 };
 
 StructuredBuffer<LayerComposite> layer_composites: register(t1);
@@ -1703,6 +1713,73 @@ LayerFragmentInput layer_vertex(uint vertex_id: SV_VertexID, uint instance_id: S
     return output;
 }
 
+// Zen's theme water (web/packages/utils/theme-wave.ts). Distances are in pixels, times in seconds.
+float water_wobble(float angle, float edge, float time, float seed) {
+    return min(36.0, 0.05 * edge) * (0.5 * sin(3.0 * angle + 1.9 * time + seed)
+        + 0.3 * sin(5.0 * angle - 2.7 * time + seed * 2.0)
+        + 0.2 * sin(8.0 * angle + 4.1 * time + seed * 3.0));
+}
+
+// The slope of a train of ripples whose front is x away: steep in front, fading out behind.
+float ripple_slope(float x, float time) {
+    float k = 6.2832 / 28.0;
+    float reach = x < 0.0 ? 70.0 : 9.8;
+    float phase = k * x - 7.0 * time;
+    return exp(-x * x / (2.0 * reach * reach)) * (-x / (reach * reach) * cos(phase) / k - sin(phase));
+}
+
+// A glint off a surface of this slope, bent a little more or less for each colour.
+float water_glint(float2 slope, float bend, float3 to_light) {
+    float3 n = normalize(float3(-slope * bend, 1.0));
+    float3 mid = normalize(to_light + float3(0.0, 0.0, 1.0));
+    return max(0.0, pow(max(dot(n, mid), 0.0), 40.0) - pow(mid.z, 40.0));
+}
+
+// The still layer on its side of the ring's edge, the light on the water over it.
+float4 under_water(float4 still, LayerComposite layer, float2 local) {
+    float scale = layer.aurora0.w;
+    float edge = layer.water_place.z;
+    float dir = layer.water_place.w;
+    float time = layer.water_play.x;
+    float seed = layer.water_play.y;
+    float prism = layer.water_play.w;
+    float light = dir > 0.0 ? 1.0 : 0.0;
+
+    float2 v = local / scale - layer.water_place.xy;
+    float away = length(v);
+    float angle = away > 0.0 ? atan2(v.y, v.x) : 0.0;
+    float e = away - edge - water_wobble(angle, edge, time, seed);
+    float2 slope = 0.9 * layer.water_play.z * dir * ripple_slope(dir * e, time) * v / max(away, 0.001);
+
+    float hue = frac(angle / 6.2832 + 0.15 * time + away * 0.0008) * 3.0;
+    float3 tint = lerp(layer.aurora2.rgb, layer.aurora0.rgb, hue - 2.0);
+    if (hue < 1.0) {
+        tint = lerp(layer.aurora0.rgb, layer.aurora1.rgb, hue);
+    } else if (hue < 2.0) {
+        tint = lerp(layer.aurora1.rgb, layer.aurora2.rgb, hue - 1.0);
+    }
+    float film = 0.02 * e + 0.35 * sin(2.0 * angle + 0.6 * time + seed) + 0.25 * sin(5.0 * angle - 0.9 * time) + 0.25 * time;
+    float3 band = 0.5 + 0.5 * cos(6.2832 * (float3(0.0, 0.33, 0.67) + film));
+    float3 sheen = lerp(lerp(tint, band, 0.5), float3(1.0, 1.0, 1.0), 0.2);
+
+    float3 to_light = normalize(float3(-0.45, -0.55, 0.7));
+    float3 spark = float3(water_glint(slope, 0.8, to_light), water_glint(slope, 1.0, to_light), water_glint(slope, 1.2, to_light));
+    float facing = dot(normalize(float3(-slope, 1.0)), to_light) - to_light.z;
+    float3 lit = 1.6 * spark * lerp(float3(1.0, 1.0, 1.0), lerp(tint, sheen, 0.6), lerp(0.4, 0.85, light))
+        + 0.6 * max(facing, 0.0) * tint;
+    float shade = lerp(0.7, 0.45, light) * max(-facing, 0.0);
+    float behind = e + 28.0 * dir;
+    lit += prism * (0.9 * sheen * exp(-e * e / 160.0) + 0.5 * exp(-e * e / 6.0));
+    lit += prism * 0.45 * tint * exp(-behind * behind / 1800.0);
+    lit = saturate(lit);
+    float cover = max(lit.r, max(lit.g, lit.b));
+    float alpha = cover + shade * (1.0 - cover);
+
+    float shown = saturate(0.5 + dir * e * scale);
+    float inside = saturate(0.5 - quad_sdf(local, layer.water_area, layer.water_radii));
+    return (float4(lit, alpha) + still * (shown * (1.0 - alpha))) * inside;
+}
+
 // The layer's content (premultiplied), its shadow under it, masked, at its opacity.
 float4 layer_fragment(LayerFragmentInput input): SV_Target {
     LayerComposite layer = layer_composites[input.layer_id];
@@ -1713,6 +1790,9 @@ float4 layer_fragment(LayerFragmentInput input): SV_Target {
     }
 
     float4 color = t_sprite.SampleLevel(s_sprite, input.uv, 0.0);
+    if ((layer.flags & 8u) != 0u) {
+        return under_water(color, layer, input.local);
+    }
     if ((layer.flags & 2u) != 0u) {
         float2 shadow_uv = input.uv - layer.shadow_offset / layer.bounds.size;
         float shadow_alpha = t_layer_shadow.SampleLevel(s_sprite, shadow_uv, 0.0).a;

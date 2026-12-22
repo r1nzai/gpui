@@ -118,6 +118,14 @@ struct OffscreenTexture {
     height: u32,
 }
 
+/// A layer drawn once, and shown every frame while it lasts.
+struct StillLayer {
+    content: Rc<Scene>,
+    region: Bounds<ScaledPixels>,
+    /// Its texture, by index into the layer pool.
+    texture: usize,
+}
+
 /// A layer's textures this frame, by index into the layer pool.
 struct LayerTextures {
     /// The region of the frame the textures hold.
@@ -289,6 +297,8 @@ struct WgpuRendererCore {
     /// Textures that hold layers, kept from frame to frame while they're used.
     layer_pool: Vec<(OffscreenTexture, bool)>,
     layer_textures: FxHashMap<*const Scene, LayerTextures>,
+    /// The still layer under water, whose texture is kept while it shows.
+    still_layer: Option<StillLayer>,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -1475,6 +1485,7 @@ impl WgpuRendererCore {
             layer_scratch: None,
             layer_pool: Vec::new(),
             layer_textures: FxHashMap::default(),
+            still_layer: None,
             #[cfg(all(
                 not(target_family = "wasm"),
                 any(test, feature = "bench-support", feature = "test-support")
@@ -1543,9 +1554,35 @@ impl WgpuRendererCore {
 
         self.layer_textures.clear();
         // Textures the last frame left unused go before this frame takes indices into the pool.
+        let still = self
+            .still_layer
+            .take()
+            .map(|still| (self.layer_pool.swap_remove(still.texture).0, still));
         self.layer_pool.retain(|(_, used)| *used);
         for (_, used) in &mut self.layer_pool {
             *used = false;
+        }
+        if let Some((texture, still)) = still
+            && scene
+                .paint_layers
+                .iter()
+                .any(|layer| Rc::ptr_eq(&layer.content, &still.content))
+        {
+            let index = self.layer_pool.len();
+            self.layer_pool.push((texture, true));
+            self.layer_textures.insert(
+                Rc::as_ptr(&still.content),
+                LayerTextures {
+                    region: still.region,
+                    content: index,
+                    mask: None,
+                    shadow: None,
+                },
+            );
+            self.still_layer = Some(StillLayer {
+                texture: index,
+                ..still
+            });
         }
         self.prepare_layers(scene, size)
             .and_then(|()| self.record_frame(scene, target_view, size, clear_color, queries))
@@ -1565,6 +1602,12 @@ impl WgpuRendererCore {
             ),
         );
         for layer in &scene.paint_layers {
+            if self
+                .layer_textures
+                .contains_key(&Rc::as_ptr(&layer.content))
+            {
+                continue;
+            }
             self.prepare_layers(&layer.content, size)?;
             if let Some(mask) = &layer.mask {
                 self.prepare_layers(mask, size)?;
@@ -1574,6 +1617,13 @@ impl WgpuRendererCore {
                 continue;
             }
             let content = self.draw_offscreen(&layer.content, region, size)?;
+            if layer.water.is_some() {
+                self.still_layer = Some(StillLayer {
+                    content: layer.content.clone(),
+                    region,
+                    texture: content,
+                });
+            }
             let mask = match &layer.mask {
                 Some(mask) => Some(self.draw_offscreen(mask, region, size)?),
                 None => None,
@@ -3633,6 +3683,7 @@ mod tests {
             perspective: [0.0; 2],
             mask_gradient: None,
             shadow: None,
+            water: None,
             content: Default::default(),
             mask: None,
         }
@@ -3685,6 +3736,51 @@ mod tests {
         // The far edge is half as tall.
         assert_pixel(&image, 14, 12, BLUE);
         assert_pixel(&image, 14, 28, WHITE);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_keeps_a_still_layer_under_water() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut old = Scene::default();
+        old.insert_primitive(solid_quad(0.0, 0.0, 200.0, 40.0, gpui::red()));
+        old.finish();
+        let old = Rc::new(old);
+        let area = Bounds {
+            origin: Point::default(),
+            size: Size {
+                width: ScaledPixels(200.),
+                height: ScaledPixels(40.),
+            },
+        };
+        let mut frame = |edge: f32, dir: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 200.0, 40.0, gpui::white()));
+            scene.insert_primitive(gpui::Primitive::Layer(gpui::PaintLayer {
+                bounds: area,
+                water: Some(gpui::LayerWater {
+                    place: [0., 20., edge, dir],
+                    aurora: [[0., 0., 0., 1.], [0.; 4], [0.; 4]],
+                    area,
+                    ..Default::default()
+                }),
+                content: old.clone(),
+                ..layer(1.0, Point::default())
+            }));
+            scene.finish();
+            renderer.render_scene_to_image(&scene, device_size(200, 40))
+        };
+        // The new inside the ring as it spreads, the old outside; the other way as it closes in.
+        for (edge, dir, near, far) in [
+            (100., 1., WHITE, RED),
+            (150., 1., WHITE, RED),
+            (100., -1., RED, WHITE),
+        ] {
+            let image = frame(edge, dir)?;
+            assert_pixel(&image, 10, 20, near);
+            assert_pixel(&image, 190, 20, far);
+        }
         Ok(())
     }
 
@@ -4035,7 +4131,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
-        assert_eq!(std::mem::size_of::<gpui::LayerComposite>(), 64 * 4);
+        assert_eq!(std::mem::size_of::<gpui::LayerComposite>(), 92 * 4);
     }
 
     #[test]

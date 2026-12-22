@@ -74,6 +74,7 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod native_view;
 mod prompts;
+mod view_transition;
 
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
@@ -87,6 +88,8 @@ use crate::util::{
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
 };
 pub use prompts::*;
+use view_transition::ViewTransition;
+pub use view_transition::Water;
 
 /// Default window size used when no explicit size is provided.
 pub const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(1095.));
@@ -1571,6 +1574,11 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    view_transition: Option<ViewTransition>,
+    view_transition_id: usize,
+    /// How many times [`App::skip_transitions`] had been called when the last frame was drawn.
+    transitions_skipped: usize,
+    pub(crate) skipping_transitions: bool,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2376,6 +2384,7 @@ impl Window {
                                     // Bypass cached view reuse so we don't replay stale
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
+                                    window.end_view_transition(cx);
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 window.advance_scene_animations(cx);
@@ -2779,6 +2788,10 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            view_transition: None,
+            view_transition_id: 0,
+            transitions_skipped: 0,
+            skipping_transitions: false,
             modifiers,
             capslock,
             scale_factor,
@@ -4241,6 +4254,10 @@ impl Window {
                 self.rendered_frame.input_handlers.push(Some(input_handler));
             }
         }
+        let captured = self.capture_still();
+        self.skipping_transitions =
+            self.in_view_transition() || self.transitions_skipped != cx.transitions_skipped;
+        self.transitions_skipped = cx.transitions_skipped;
         if !cx.mode.skip_drawing() {
             self.layout_engine
                 .as_mut()
@@ -4260,6 +4277,7 @@ impl Window {
                 self.glyph_cache.clear();
             }
             self.draw_roots(cx);
+            self.paint_view_transition(cx);
             #[cfg(feature = "profiler")]
             {
                 let viewport_size = self.viewport_size;
@@ -4314,10 +4332,13 @@ impl Window {
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
-        self.image_atlas_cache.finish_frame(
-            self.sprite_atlas.as_ref(),
-            &self.rendered_frame.painted_images,
-        );
+        // The images of the frame just kept still are drawn once more, into its texture.
+        if !captured {
+            self.image_atlas_cache.finish_frame(
+                self.sprite_atlas.as_ref(),
+                &self.rendered_frame.painted_images,
+            );
+        }
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
@@ -4543,7 +4564,7 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.hit_test_pointer(|position| self.next_frame.hit_test(position));
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -5505,6 +5526,7 @@ impl Window {
                 blur: shadow.blur.0 * scale_factor / 2.,
                 offset: shadow.offset.scale(scale_factor),
             }),
+            water: None,
             content: Default::default(),
             mask: None,
         };
@@ -7154,7 +7176,8 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test =
+            self.hit_test_pointer(|position| self.rendered_frame.hit_test(position));
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -9316,6 +9339,72 @@ mod tests {
         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
+
+    #[gpui::test]
+    fn a_view_transition_changes_the_window_under_a_still_picture(cx: &mut TestAppContext) {
+        use crate::{VisualTestContext, Water};
+        struct Page;
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().bg(crate::red())
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Page);
+        let changes = Rc::new(Cell::new(0));
+        let start = |cx: &mut VisualTestContext| {
+            let changes = changes.clone();
+            cx.update(|window, cx| {
+                window.view_transition(cx, move |_, _| {
+                    changes.set(changes.get() + 1);
+                    |elapsed, _| {
+                        (elapsed < Duration::from_millis(100)).then(|| Water {
+                            area: Bounds::default(),
+                            corner_radii: Default::default(),
+                            from: Point::default(),
+                            edge: px(elapsed.as_millis() as f32),
+                            closing: false,
+                            time: 0.,
+                            seed: 0.,
+                            strength: 0.,
+                            prism: 0.,
+                            aurora: [crate::rgb(0); 3],
+                        })
+                    }
+                })
+            })
+        };
+        let step = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                for callback in window.next_frame_callbacks.take() {
+                    callback(window, cx);
+                }
+                if window.invalidator.is_dirty() {
+                    window.draw(cx).clear(cx);
+                }
+                let layers = &window.rendered_frame.scene.paint_layers;
+                layers.first().map(|layer| {
+                    assert_eq!(layer.content.quads.len(), 1);
+                    layer.water.unwrap().place[2]
+                })
+            })
+        };
+
+        start(cx);
+        assert_eq!(changes.get(), 0);
+        // Another, started before the first changed anything, doesn't lose its change.
+        start(cx);
+        assert_eq!(changes.get(), 1);
+        assert_eq!(step(cx), Some(0.));
+        assert_eq!(changes.get(), 2);
+        cx.update(|window, _| assert!(window.in_view_transition()));
+        step(cx);
+        cx.executor().advance_clock(Duration::from_millis(50));
+        assert_eq!(step(cx), Some(50.));
+        cx.executor().advance_clock(Duration::from_millis(50));
+        assert_eq!(step(cx), None);
+        cx.update(|window, _| assert!(!window.in_view_transition()));
+    }
 
     #[test]
     fn a_shadows_corners_grow_with_its_spread() {

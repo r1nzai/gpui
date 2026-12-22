@@ -57,6 +57,10 @@ fn read_vec2_f32(cursor: ptr<function, InstanceCursor>) -> vec2<f32> {
     return vec2<f32>(read_f32(cursor), read_f32(cursor));
 }
 
+fn read_vec4_f32(cursor: ptr<function, InstanceCursor>) -> vec4<f32> {
+    return vec4<f32>(read_vec2_f32(cursor), read_vec2_f32(cursor));
+}
+
 fn read_vec2_i32(cursor: ptr<function, InstanceCursor>) -> vec2<i32> {
     return vec2<i32>(read_i32(cursor), read_i32(cursor));
 }
@@ -330,7 +334,7 @@ fn load_blur_pass(instance_id: u32) -> BlurPass {
 }
 
 fn load_layer(instance_id: u32) -> LayerComposite {
-    var cursor = instance_cursor(instance_id * 64u);
+    var cursor = instance_cursor(instance_id * 92u);
     return LayerComposite(
         read_bounds(&cursor),
         read_bounds(&cursor),
@@ -342,7 +346,14 @@ fn load_layer(instance_id: u32) -> LayerComposite {
         read_bounds(&cursor),
         read_background(&cursor),
         read_vec2_f32(&cursor),
-        0u,
-        0u,
+        read_word(&cursor),
+        read_word(&cursor),
+        read_vec4_f32(&cursor),
+        read_vec4_f32(&cursor),
+        read_vec4_f32(&cursor),
+        read_vec4_f32(&cursor),
+        read_vec4_f32(&cursor),
+        read_bounds(&cursor),
+        read_corners(&cursor),
     );
 }

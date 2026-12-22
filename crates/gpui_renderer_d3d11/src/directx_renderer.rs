@@ -116,6 +116,14 @@ struct DrawTarget {
     view: Option<ID3D11RenderTargetView>,
 }
 
+/// A layer drawn once, and shown every frame while it lasts.
+struct StillLayer {
+    content: Rc<Scene>,
+    region: Bounds<ScaledPixels>,
+    /// Its texture, by index into the layer pool.
+    texture: usize,
+}
+
 /// A layer's textures this frame, by index into the layer pool.
 struct LayerTextures {
     /// The region of the frame the textures hold.
@@ -144,6 +152,8 @@ pub struct D3D11Renderer {
     /// Textures that hold layers, kept from frame to frame while they're used.
     layer_pool: Vec<(BackdropTarget, bool)>,
     layer_textures: HashMap<*const Scene, LayerTextures>,
+    /// The still layer under water, whose texture is kept while it shows.
+    still_layer: Option<StillLayer>,
 
     width: u32,
     height: u32,
@@ -302,6 +312,7 @@ impl D3D11Renderer {
             layer_scratch: None,
             layer_pool: Vec::new(),
             layer_textures: HashMap::default(),
+            still_layer: None,
             width: 1,
             height: 1,
             skip_draws: false,
@@ -409,6 +420,7 @@ impl D3D11Renderer {
             self.target.take();
             self.layer_scratch.take();
             self.layer_pool.clear();
+            self.still_layer = None;
             self.layer_textures.clear();
             if let Some(devices) = &self.devices {
                 devices.device_context.OMSetRenderTargets(None, None);
@@ -493,9 +505,35 @@ impl D3D11Renderer {
     ) -> Result<()> {
         self.layer_textures.clear();
         // Textures the last frame left unused go before this frame takes indices into the pool.
+        let still = self
+            .still_layer
+            .take()
+            .map(|still| (self.layer_pool.swap_remove(still.texture).0, still));
         self.layer_pool.retain(|(_, used)| *used);
         for (_, used) in &mut self.layer_pool {
             *used = false;
+        }
+        if let Some((texture, still)) = still
+            && scene
+                .paint_layers
+                .iter()
+                .any(|layer| Rc::ptr_eq(&layer.content, &still.content))
+        {
+            let index = self.layer_pool.len();
+            self.layer_pool.push((texture, true));
+            self.layer_textures.insert(
+                Rc::as_ptr(&still.content),
+                LayerTextures {
+                    region: still.region,
+                    content: index,
+                    mask: None,
+                    shadow: None,
+                },
+            );
+            self.still_layer = Some(StillLayer {
+                texture: index,
+                ..still
+            });
         }
         let result = self.prepare_layers(scene).and_then(|()| {
             let resources = self.resources.as_ref().context("resources missing")?;
@@ -529,6 +567,12 @@ impl D3D11Renderer {
             ),
         );
         for layer in &scene.paint_layers {
+            if self
+                .layer_textures
+                .contains_key(&Rc::as_ptr(&layer.content))
+            {
+                continue;
+            }
             self.prepare_layers(&layer.content)?;
             if let Some(mask) = &layer.mask {
                 self.prepare_layers(mask)?;
@@ -538,6 +582,13 @@ impl D3D11Renderer {
                 continue;
             }
             let content = self.draw_offscreen(&layer.content, region)?;
+            if layer.water.is_some() {
+                self.still_layer = Some(StillLayer {
+                    content: layer.content.clone(),
+                    region,
+                    texture: content,
+                });
+            }
             let mask = match &layer.mask {
                 Some(mask) => Some(self.draw_offscreen(mask, region)?),
                 None => None,

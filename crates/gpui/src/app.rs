@@ -1060,6 +1060,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    pub(crate) transitions_skipped: usize,
     pub(crate) unhandled_key: Option<UnhandledKeyHandler>,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
@@ -1180,6 +1181,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                transitions_skipped: 0,
                 unhandled_key: None,
                 synced_animation_epoch,
                 power_mode,
@@ -1540,6 +1542,13 @@ impl App {
             self.reduce_motion = reduce_motion;
             self.refresh_windows();
         }
+    }
+
+    /// Redraws every window with its elements' transitions skipped in that frame: every colour
+    /// changes at once, as when the theme changes.
+    pub fn skip_transitions(&mut self) {
+        self.transitions_skipped += 1;
+        self.refresh_windows();
     }
 
     /// Schedules all windows in the application to be redrawn. This can be called

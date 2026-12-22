@@ -249,6 +249,15 @@ impl Scene {
         }
     }
 
+    /// Moves the water over a still layer, without the scene being rebuilt.
+    pub(crate) fn set_water(&mut self, water: LayerWater) {
+        for layer in &mut self.paint_layers {
+            if let Some(shown) = &mut layer.water {
+                *shown = water;
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.paint_operations.len()
     }
@@ -1124,6 +1133,8 @@ pub struct PaintLayer {
     pub mask_gradient: Option<(Bounds<ScaledPixels>, Background)>,
     /// A blurred copy of the content's alpha, drawn under it, as CSS's `text-shadow`.
     pub shadow: Option<LayerShadow>,
+    /// The content is a still picture that water runs over, the same every frame.
+    pub water: Option<LayerWater>,
     pub content: Rc<Scene>,
     /// A scene whose alpha masks the content.
     pub mask: Option<Rc<Scene>>,
@@ -1138,7 +1149,8 @@ pub struct LayerComposite {
     pub content_mask: Bounds<ScaledPixels>,
     pub transformation: TransformationMatrix,
     pub opacity: f32,
-    /// 1: masked by the mask texture; 2: has a shadow; 4: masked by `mask_background`.
+    /// 1: masked by the mask texture; 2: has a shadow; 4: masked by `mask_background`; 8: under
+    /// `water`.
     pub flags: u32,
     pub shadow_color: Hsla,
     pub shadow_offset: Point<ScaledPixels>,
@@ -1147,6 +1159,24 @@ pub struct LayerComposite {
     pub perspective: [f32; 2],
     /// Keeps the record a whole number of four-word texels for the WebGL decoder.
     pub pad: [u32; 2],
+    pub water: LayerWater,
+}
+
+/// A ring spreading over a layer, or closing in on it, that shows the layer on one side of its
+/// edge only, and the light on the water it makes.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct LayerWater {
+    /// Where the drop fell, how far its edge is, and which way that goes: 1 out, -1 in.
+    pub place: [f32; 4],
+    /// Seconds, the edge's waves' phase, the ripples' height, the sheen's strength.
+    pub play: [f32; 4],
+    /// Three colours; the first's fourth part is how many device pixels a pixel is.
+    pub aurora: [[f32; 4]; 3],
+    /// What the layer and the water show in, on screen.
+    pub area: Bounds<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
 }
 
 impl PaintLayer {
@@ -1160,13 +1190,15 @@ impl PaintLayer {
             opacity: self.opacity,
             flags: self.mask.is_some() as u32
                 | (self.shadow.is_some() as u32) << 1
-                | (self.mask_gradient.is_some() as u32) << 2,
+                | (self.mask_gradient.is_some() as u32) << 2
+                | (self.water.is_some() as u32) << 3,
             shadow_color: self.shadow.map(|shadow| shadow.color).unwrap_or_default(),
             shadow_offset: self.shadow.map(|shadow| shadow.offset).unwrap_or_default(),
             mask_bounds,
             mask_background,
             perspective: self.perspective,
             pad: [0; 2],
+            water: self.water.unwrap_or_default(),
         }
     }
 }

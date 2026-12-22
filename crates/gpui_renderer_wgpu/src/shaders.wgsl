@@ -1762,7 +1762,7 @@ struct LayerComposite {
     content_mask: Bounds,
     transformation: TransformationMatrix,
     opacity: f32,
-    // 1u: masked by t_layer_mask; 2u: has a shadow in t_layer_shadow; 4u: masked by mask_background.
+    // 1u: masked by t_layer_mask; 2u: has a shadow in t_layer_shadow; 4u: masked by mask_background; 8u: under water.
     flags: u32,
     shadow_color: Hsla,
     shadow_offset: vec2<f32>,
@@ -1771,6 +1771,16 @@ struct LayerComposite {
     perspective: vec2<f32>,
     pad0: u32,
     pad1: u32,
+    // The drop's place, the edge's distance, 1 going out or -1 in.
+    water_place: vec4<f32>,
+    // Seconds, the waves' phase, the ripples' height, the sheen's strength.
+    water_play: vec4<f32>,
+    // The first's w is the scale factor.
+    aurora0: vec4<f32>,
+    aurora1: vec4<f32>,
+    aurora2: vec4<f32>,
+    water_area: Bounds,
+    water_radii: Corners,
 }
 
 @group(2) @binding(2) var t_layer_mask: texture_2d<f32>;
@@ -1800,6 +1810,73 @@ fn vs_layer(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) inst
     return out;
 }
 
+// Zen's theme water (web/packages/utils/theme-wave.ts). Distances are in pixels, times in seconds.
+fn water_wobble(angle: f32, edge: f32, time: f32, seed: f32) -> f32 {
+    return min(36.0, 0.05 * edge) * (0.5 * sin(3.0 * angle + 1.9 * time + seed)
+        + 0.3 * sin(5.0 * angle - 2.7 * time + seed * 2.0)
+        + 0.2 * sin(8.0 * angle + 4.1 * time + seed * 3.0));
+}
+
+// The slope of a train of ripples whose front is x away: steep in front, fading out behind.
+fn ripple_slope(x: f32, time: f32) -> f32 {
+    let k = 6.2832 / 28.0;
+    let reach = select(9.8, 70.0, x < 0.0);
+    let phase = k * x - 7.0 * time;
+    return exp(-x * x / (2.0 * reach * reach)) * (-x / (reach * reach) * cos(phase) / k - sin(phase));
+}
+
+// A glint off a surface of this slope, bent a little more or less for each colour.
+fn water_glint(slope: vec2<f32>, bend: f32, to_light: vec3<f32>) -> f32 {
+    let n = normalize(vec3<f32>(-slope * bend, 1.0));
+    let mid = normalize(to_light + vec3<f32>(0.0, 0.0, 1.0));
+    return max(0.0, pow(max(dot(n, mid), 0.0), 40.0) - pow(mid.z, 40.0));
+}
+
+// The still layer on its side of the ring's edge, the light on the water over it.
+fn under_water(still: vec4<f32>, layer: LayerComposite, local: vec2<f32>) -> vec4<f32> {
+    let scale = layer.aurora0.w;
+    let edge = layer.water_place.z;
+    let dir = layer.water_place.w;
+    let time = layer.water_play.x;
+    let seed = layer.water_play.y;
+    let prism = layer.water_play.w;
+    let light = select(0.0, 1.0, dir > 0.0);
+
+    let v = local / scale - layer.water_place.xy;
+    let away = length(v);
+    let angle = select(0.0, atan2(v.y, v.x), away > 0.0);
+    let e = away - edge - water_wobble(angle, edge, time, seed);
+    let slope = 0.9 * layer.water_play.z * dir * ripple_slope(dir * e, time) * v / max(away, 0.001);
+
+    let hue = fract(angle / 6.2832 + 0.15 * time + away * 0.0008) * 3.0;
+    var tint = mix(layer.aurora2.rgb, layer.aurora0.rgb, hue - 2.0);
+    if (hue < 1.0) {
+        tint = mix(layer.aurora0.rgb, layer.aurora1.rgb, hue);
+    } else if (hue < 2.0) {
+        tint = mix(layer.aurora1.rgb, layer.aurora2.rgb, hue - 1.0);
+    }
+    let film = 0.02 * e + 0.35 * sin(2.0 * angle + 0.6 * time + seed) + 0.25 * sin(5.0 * angle - 0.9 * time) + 0.25 * time;
+    let band = 0.5 + 0.5 * cos(6.2832 * (vec3<f32>(0.0, 0.33, 0.67) + film));
+    let sheen = mix(mix(tint, band, 0.5), vec3<f32>(1.0, 1.0, 1.0), 0.2);
+
+    let to_light = normalize(vec3<f32>(-0.45, -0.55, 0.7));
+    let spark = vec3<f32>(water_glint(slope, 0.8, to_light), water_glint(slope, 1.0, to_light), water_glint(slope, 1.2, to_light));
+    let facing = dot(normalize(vec3<f32>(-slope, 1.0)), to_light) - to_light.z;
+    var lit = 1.6 * spark * mix(vec3<f32>(1.0, 1.0, 1.0), mix(tint, sheen, 0.6), mix(0.4, 0.85, light))
+        + 0.6 * max(facing, 0.0) * tint;
+    let shade = mix(0.7, 0.45, light) * max(-facing, 0.0);
+    let behind = e + 28.0 * dir;
+    lit += prism * (0.9 * sheen * exp(-e * e / 160.0) + 0.5 * exp(-e * e / 6.0));
+    lit += prism * 0.45 * tint * exp(-behind * behind / 1800.0);
+    lit = saturate(lit);
+    let cover = max(lit.r, max(lit.g, lit.b));
+    let alpha = cover + shade * (1.0 - cover);
+
+    let shown = saturate(0.5 + dir * e * scale);
+    let inside = saturate(0.5 - quad_sdf(local, layer.water_area, layer.water_radii));
+    return (vec4<f32>(lit, alpha) + still * (shown * (1.0 - alpha))) * inside;
+}
+
 // The layer's content (premultiplied), its shadow under it, masked, at its opacity.
 @fragment
 fn fs_layer(input: LayerVarying) -> @location(0) vec4<f32> {
@@ -1811,6 +1888,9 @@ fn fs_layer(input: LayerVarying) -> @location(0) vec4<f32> {
     }
 
     var color = textureSampleLevel(t_sprite, s_sprite, input.uv, 0.0);
+    if ((layer.flags & 8u) != 0u) {
+        return under_water(color, layer, input.local);
+    }
     if ((layer.flags & 2u) != 0u) {
         let shadow_uv = input.uv - layer.shadow_offset / layer.bounds.size;
         let shadow_alpha = textureSampleLevel(t_layer_shadow, s_sprite, shadow_uv, 0.0).a;
