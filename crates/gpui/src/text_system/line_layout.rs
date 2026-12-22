@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;

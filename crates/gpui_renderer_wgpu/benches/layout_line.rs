@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 use criterion::{Criterion, criterion_group, criterion_main};
 use gpui::{FontFallbacks, FontRun, PlatformTextSystem, font, px};
 use gpui_renderer_wgpu::CosmicTextSystem;

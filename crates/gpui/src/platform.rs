@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 mod app_menu;
 mod keyboard;
 mod keystroke;

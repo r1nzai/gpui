@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 //! `Editor` — the workhorse entity. It owns the cursor, blink, focus, keyboard
 //! handling, and the specialized text-shaping renderer. The *text itself* lives
 //! in a shared `Entity<String>` it's handed at construction, so the value is

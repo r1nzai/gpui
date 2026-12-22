@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 use std::{borrow::Cow, hint::black_box, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result};

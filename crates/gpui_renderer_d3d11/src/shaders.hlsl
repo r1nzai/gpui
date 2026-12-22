@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 cbuffer GlobalParams: register(b0) {
     float2 global_viewport_size;
     float text_contrast;

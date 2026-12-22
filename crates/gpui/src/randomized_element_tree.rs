@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 //! A seeded, mutable element tree for benchmarks and tests of GPUI rendering.
 use crate::{
     AlignContent, AlignItems, AlignSelf, AnimationExt as _, AnyElement, App, AppContext as _,

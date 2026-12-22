@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 use crate::{Pixels, Point, point, px};
 use anyhow::{Context as _, bail};
 use schemars::{JsonSchema, json_schema};

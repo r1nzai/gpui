@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 // Storage-buffer instance transport. Concatenated after `shaders.wgsl` on backends
 // with storage buffer support; `shaders_webgl.wgsl` is the WebGL2 counterpart that
 // decodes the same records from a texture instead.

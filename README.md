@@ -1,3 +1,30 @@
+# GPUI, with more CSS
+
+A fork of [Zed's GPUI](https://github.com/zed-industries/gpui) 0.3.0 with backdrop blur, radial gradients, layers and masks, style transitions, letter-spacing, touch and zoomed subtrees, drawn to match a browser. It's the engine of [Zen](https://github.com/r1nzai/Zen) for desktop. It isn't made or endorsed by Zed.
+
+[CHANGES.md](CHANGES.md) lists everything it adds.
+
+| Platform | State |
+| --- | --- |
+| Windows | Everything works |
+| Linux | Everything but the Windows-only parts; passes its tests, less used than Windows |
+| Web | Untested with these changes |
+| macOS, iOS | No backdrop blur or layers yet; the rest is untested |
+
+```toml
+[dependencies]
+gpui = { git = "https://github.com/r1nzai/gpui" }
+gpui_platform = { git = "https://github.com/r1nzai/gpui", features = ["font-kit", "wayland", "x11"] }
+```
+
+Take both from here: crates built on `gpui` from crates.io see it as a different library. The `zen` branch is this fork; `main` follows Zed's. The API can change at any time, so pin a `rev`.
+
+Please report problems with this fork [here](https://github.com/r1nzai/gpui/issues), not to Zed.
+
+The rest of this page is Zed's own README.
+
+---
+
 # GPUI
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/zed-industries/gpui/blob/main/LICENSE-APACHE)

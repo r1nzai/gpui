@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 //! Painting many primitives: draw-order assignment (`BoundsTree`), `Scene::finish`
 //! sorting and batching, and, through a window, everything from paint to GPU submission.
 //!

@@ -1,3 +1,4 @@
+// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
 #![cfg_attr(target_family = "wasm", no_main)]
 
 #[path = "example_support/fonts.rs"]
