@@ -907,6 +907,18 @@ impl Hitbox {
     }
 }
 
+impl Hitbox {
+    fn scaled(&self, factor: f32) -> Self {
+        Self {
+            bounds: self.bounds.map(|v| v * factor),
+            content_mask: ContentMask {
+                bounds: self.content_mask.bounds.map(|v| v * factor),
+            },
+            ..self.clone()
+        }
+    }
+}
+
 /// How the hitbox affects mouse behavior.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum HitboxBehavior {
@@ -992,6 +1004,7 @@ pub(crate) struct TooltipBounds {
 pub(crate) struct TooltipRequest {
     id: TooltipId,
     tooltip: AnyTooltip,
+    zoom: f32,
 }
 
 /// The ids of the elements being drawn, root first, with the hash of every
@@ -1047,6 +1060,7 @@ pub(crate) struct DeferredDraw {
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
+    zoom: f32,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
     prepaint_range: Range<PrepaintStateIndex>,
@@ -1585,6 +1599,8 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// What's drawn, or heard, now is this much larger than the window: see [`Self::with_zoom`].
+    zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -2800,6 +2816,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom: 1.0,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -3669,7 +3686,7 @@ impl Window {
 
     /// Returns the size of the drawable area within the window.
     pub fn viewport_size(&self) -> Size<Pixels> {
-        self.viewport_size
+        self.viewport_size.map(|v| v / self.zoom)
     }
 
     /// Returns the platform's visible viewport in window-local logical pixels.
@@ -3868,8 +3885,38 @@ impl Window {
     /// The scale factor of the display associated with the window. For example, it could
     /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
     /// be rendered as two pixels on screen.
+    ///
+    /// Inside [`Self::with_zoom`], what's drawn there is that much larger again.
     pub fn scale_factor(&self) -> f32 {
-        self.scale_factor
+        self.scale_factor * self.zoom
+    }
+
+    /// How much larger what's being drawn, or the listener being called, is than the window.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Draws `f` larger or smaller, as CSS's `scale` from the window's top left corner: laid out
+    /// at its own size and drawn, text and all, at the size it's shown, with its hitboxes to match.
+    ///
+    /// Inside, everything is in the zoomed units: a place in the window is it divided by `zoom`,
+    /// and so are [`Self::mouse_position`], [`Self::viewport_size`], and what its listeners hear.
+    /// What's drawn has to be laid out in there too, on its own, as by
+    /// [`AnyElement::prepaint_as_root`], and prepainted and painted at the same zoom.
+    pub fn with_zoom<R>(&mut self, zoom: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let mask = self.content_mask().bounds.map(|v| v / zoom);
+        self.content_mask_stack.push(ContentMask { bounds: mask });
+        let result = self.at_zoom(self.zoom * zoom, f);
+        self.content_mask_stack.pop();
+        result
+    }
+
+    fn at_zoom<R>(&mut self, zoom: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        let was = mem::replace(&mut self.zoom, zoom);
+        let result = f(self);
+        self.zoom = was;
+        result
     }
 
     /// Overrides the display scale factor for tests.
@@ -4174,7 +4221,7 @@ impl Window {
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
-        self.mouse_position
+        self.mouse_position / self.zoom
     }
 
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
@@ -4657,7 +4704,7 @@ impl Window {
                 continue;
             };
             let mut element = tooltip_request.tooltip.view.clone().into_any_element();
-            let mouse_position = tooltip_request.tooltip.mouse_position;
+            let mouse_position = tooltip_request.tooltip.mouse_position * tooltip_request.zoom;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
 
             let mut tooltip_bounds =
@@ -4694,8 +4741,11 @@ impl Window {
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
             // case, instead update the tooltip's visibility here.
-            let is_visible =
-                (tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
+            let zoom = tooltip_request.zoom;
+            let is_visible = self.at_zoom(zoom, |window| {
+                let bounds = tooltip_bounds.map(|v| v / zoom);
+                (tooltip_request.tooltip.check_visible_and_update)(bounds, window, cx)
+            });
             if !is_visible {
                 continue;
             }
@@ -4763,6 +4813,8 @@ impl Window {
                 if let Some(mut element) = element {
                     let content_mask =
                         self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                    let zoom = self.next_frame.deferred_draws[deferred_draw_ix].zoom;
+                    let unzoomed = mem::replace(&mut self.zoom, zoom);
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
@@ -4774,6 +4826,7 @@ impl Window {
                             });
                         });
                     });
+                    self.zoom = unzoomed;
                     self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
                         accessed_entities;
                     self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
@@ -4819,6 +4872,7 @@ impl Window {
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
+                let unzoomed = mem::replace(&mut self.zoom, deferred_draw.zoom);
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
                         window.with_content_mask(content_mask, |window| {
@@ -4828,6 +4882,7 @@ impl Window {
                         })
                     })
                 });
+                self.zoom = unzoomed;
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
@@ -4899,6 +4954,7 @@ impl Window {
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
+                    zoom: deferred_draw.zoom,
                     priority: deferred_draw.priority,
                     element: None,
                     absolute_offset: deferred_draw.absolute_offset,
@@ -5019,9 +5075,11 @@ impl Window {
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
-        self.next_frame
-            .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+        self.next_frame.tooltip_requests.push(Some(TooltipRequest {
+            id,
+            tooltip,
+            zoom: self.zoom,
+        }));
         id
     }
 
@@ -5186,7 +5244,7 @@ impl Window {
             .unwrap_or_else(|| ContentMask {
                 bounds: Bounds {
                     origin: Point::default(),
-                    size: self.viewport_size,
+                    size: self.viewport_size(),
                 },
             })
     }
@@ -5405,6 +5463,7 @@ impl Window {
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
             rem_size: self.rem_size(),
+            zoom: self.zoom,
             priority,
             element: Some(element),
             absolute_offset,
@@ -6572,7 +6631,7 @@ impl Window {
             content_mask,
             behavior,
         };
-        self.next_frame.hitboxes.push(hitbox.clone());
+        self.next_frame.hitboxes.push(hitbox.scaled(self.zoom));
         hitbox
     }
 
@@ -6581,6 +6640,7 @@ impl Window {
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: Hitbox) {
         self.invalidator.debug_assert_paint();
+        let hitbox = hitbox.scaled(self.zoom);
         self.next_frame.window_control_hitboxes.push((area, hitbox));
     }
 
@@ -6667,7 +6727,9 @@ impl Window {
         if focus_handle.is_focused(self) {
             let cx = self.to_async(cx);
             self.next_frame.input_handlers.push(Some(
-                PlatformInputHandler::new(cx, Box::new(input_handler)).with_focus(focus_handle.id),
+                PlatformInputHandler::new(cx, Box::new(input_handler))
+                    .with_focus(focus_handle.id)
+                    .with_zoom(self.zoom),
             ));
         }
     }
@@ -6725,10 +6787,17 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let zoom = self.zoom;
         self.next_frame.mouse_listeners.push(Some(Box::new(
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
-                if let Some(event) = event.downcast_ref() {
+                let Some(event) = event.downcast_ref::<Event>() else {
+                    return;
+                };
+                if zoom == 1.0 {
                     listener(event, phase, window, cx)
+                } else {
+                    let event = event.scaled(1.0 / zoom);
+                    window.at_zoom(zoom, |window| listener(&event, phase, window, cx))
                 }
             },
         )));
@@ -6748,10 +6817,11 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let zoom = self.zoom;
         self.next_frame.dispatch_tree.on_key_event(Rc::new(
             move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| {
                 if let Some(event) = event.downcast_ref::<Event>() {
-                    listener(event, phase, window, cx)
+                    window.at_zoom(zoom, |window| listener(event, phase, window, cx))
                 }
             },
         ));

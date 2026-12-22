@@ -29,6 +29,7 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::ResizeUp => Shape::NResize,
         CursorStyle::ResizeDown => Shape::SResize,
         CursorStyle::ResizeUpDown => Shape::NsResize,
+        CursorStyle::Move => Shape::Move,
         CursorStyle::ResizeUpLeftDownRight => Shape::NwseResize,
         CursorStyle::ResizeUpRightDownLeft => Shape::NeswResize,
         CursorStyle::ResizeColumn => Shape::ColResize,

@@ -3201,7 +3201,7 @@ impl Interactivity {
                             cx.active_drag = Some(AnyDrag {
                                 view: drag,
                                 value: listener.value,
-                                cursor_offset,
+                                cursor_offset: cursor_offset * window.zoom(),
                                 cursor_style: drag_cursor_style,
                                 external_payload_source,
                             });

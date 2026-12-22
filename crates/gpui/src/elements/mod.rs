@@ -25,3 +25,5 @@ pub use surface::*;
 pub use svg::*;
 pub use text::*;
 pub use uniform_list::*;
+mod zoom;
+pub use zoom::*;

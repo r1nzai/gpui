@@ -1385,6 +1385,7 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
         CursorStyle::ResizeUp => &["n-resize", "top_side"],
         CursorStyle::ResizeDown => &["s-resize", "bottom_side"],
         CursorStyle::ResizeUpDown => &["sb_v_double_arrow", "ns-resize"],
+        CursorStyle::Move => &["move", "fleur", "size_all"],
         CursorStyle::ResizeUpLeftDownRight => &["size_fdiag", "bd_double_arrow", "nwse-resize"],
         CursorStyle::ResizeUpRightDownLeft => &["size_bdiag", "nesw-resize", "fd_double_arrow"],
         CursorStyle::ResizeColumn => &["col-resize", "sb_h_double_arrow"],

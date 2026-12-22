@@ -2259,6 +2259,7 @@ pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
     focus_id: Option<crate::FocusId>,
+    zoom: f32,
 }
 
 #[expect(missing_docs)]
@@ -2275,7 +2276,14 @@ impl PlatformInputHandler {
             cx,
             handler,
             focus_id: None,
+            zoom: 1.0,
         }
+    }
+
+    /// The handler works in places drawn inside [`Window::with_zoom`].
+    pub(crate) fn with_zoom(mut self, zoom: f32) -> Self {
+        self.zoom = zoom;
+        self
     }
 
     pub(crate) fn with_focus(mut self, focus_id: crate::FocusId) -> Self {
@@ -2373,6 +2381,7 @@ impl PlatformInputHandler {
             .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
             .ok()
             .flatten()
+            .map(|bounds| bounds.map(|v| v * self.zoom))
     }
 
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {
@@ -2382,6 +2391,9 @@ impl PlatformInputHandler {
                     .selection_bounds_for_range(range_utf16, window, cx)
             })
             .unwrap_or_default()
+            .into_iter()
+            .map(|bounds| bounds.map(|v| v * self.zoom))
+            .collect()
     }
 
     #[allow(dead_code)]
@@ -2438,7 +2450,8 @@ impl PlatformInputHandler {
         let marked_range = self.handler.marked_text_range(window, cx);
         let selection = self.handler.selected_text_range(true, window, cx)?;
         Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
-            self.handler.bounds_for_range(range, window, cx)
+            let bounds = self.handler.bounds_for_range(range, window, cx)?;
+            Some(bounds.map(|v| v * self.zoom))
         })
     }
 
@@ -2453,7 +2466,10 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                let point = point / self.zoom;
+                self.handler.character_index_for_point(point, window, cx)
+            })
             .ok()
             .flatten()
     }
@@ -3291,12 +3307,16 @@ pub enum CursorStyle {
     ResizeUpDown,
 
     /// A resize cursor directing up-left and down-right
-    /// corresponds to the CSS cursor value `nesw-resize`
+    /// corresponds to the CSS cursor value `nwse-resize`
     ResizeUpLeftDownRight,
 
     /// A resize cursor directing up-right and down-left
-    /// corresponds to the CSS cursor value `nwse-resize`
+    /// corresponds to the CSS cursor value `nesw-resize`
     ResizeUpRightDownLeft,
+
+    /// A cursor saying the thing under it can be moved
+    /// corresponds to the CSS cursor value `move`
+    Move,
 
     /// A cursor indicating that the item/column can be resized horizontally.
     /// corresponds to the CSS cursor value `col-resize`

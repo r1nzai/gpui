@@ -324,6 +324,7 @@ struct ViewElementState {
 struct ViewElementCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
+    scale_factor: f32,
     text_style: TextStyle,
     opacity: f32,
 }
@@ -536,6 +537,7 @@ fn prepaint_view(
             global_id.unwrap(),
             |element_state, window| {
                 let content_mask = window.content_mask();
+                let scale_factor = window.scale_factor();
                 let text_style = window.text_style();
                 let opacity = window.element_opacity();
 
@@ -544,6 +546,7 @@ fn prepaint_view(
                 if let Some(mut element_state) = element_state
                     && element_state.cache_key.bounds == bounds
                     && element_state.cache_key.content_mask == content_mask
+                    && element_state.cache_key.scale_factor == scale_factor
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && !window.dirty_views.contains(&entity_id)
@@ -580,6 +583,7 @@ fn prepaint_view(
                         cache_key: ViewElementCacheKey {
                             bounds,
                             content_mask,
+                            scale_factor,
                             text_style,
                             opacity,
                         },
