@@ -1392,6 +1392,36 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Whether what's outside this element is out of reach while it's open, as `aria-modal`.
+    fn aria_modal(mut self, modal: bool) -> Self {
+        self.interactivity().aria.modal = modal;
+        self
+    }
+
+    /// Changes in this element are announced: at once when assertive, else in turn.
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
+        self
+    }
+
+    /// Whether this element's value is wrong, as `aria-invalid`.
+    fn aria_invalid(mut self, invalid: bool) -> Self {
+        self.interactivity().aria.invalid = invalid;
+        self
+    }
+
+    /// Whether this element is still being filled in, as `aria-busy`.
+    fn aria_busy(mut self, busy: bool) -> Self {
+        self.interactivity().aria.busy = busy;
+        self
+    }
+
+    /// Whether this element is where one is, among others like it, as `aria-current`.
+    fn aria_current(mut self, current: bool) -> Self {
+        self.interactivity().aria.current = current;
+        self
+    }
+
     /// Set the accessible description for this element. Unlike the label (which
     /// names the element), the description provides supplementary information
     /// that assistive technology announces after the name, role, and value -
@@ -2208,6 +2238,11 @@ pub(crate) struct AriaProperties {
     pub(crate) author_id: Option<SharedString>,
     pub(crate) label: Option<SharedString>,
     pub(crate) description: Option<SharedString>,
+    pub(crate) modal: bool,
+    pub(crate) live: Option<accesskit::Live>,
+    pub(crate) invalid: bool,
+    pub(crate) busy: bool,
+    pub(crate) current: bool,
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
@@ -2428,6 +2463,7 @@ impl Interactivity {
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
+            window.set_focus_bounds(focus_handle, bounds);
 
             if window.a11y.is_active() {
                 if let Some(global_id) = global_id {
@@ -3675,6 +3711,21 @@ impl Interactivity {
         }
         if let Some(label) = &self.aria.label {
             node.set_label(label.to_string());
+        }
+        if self.aria.modal {
+            node.set_modal();
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
+        }
+        if self.aria.invalid {
+            node.set_invalid(accesskit::Invalid::True);
+        }
+        if self.aria.busy {
+            node.set_busy();
+        }
+        if self.aria.current {
+            node.set_aria_current(accesskit::AriaCurrent::True);
         }
         if let Some(description) = &self.aria.description {
             node.set_description(description.to_string());

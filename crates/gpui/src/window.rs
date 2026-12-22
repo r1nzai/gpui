@@ -49,7 +49,7 @@ use objc2_core_video::CVPixelBuffer;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 use refineable::Refineable;
-use slotmap::SlotMap;
+use slotmap::{SecondaryMap, SlotMap};
 use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
@@ -1554,6 +1554,7 @@ pub struct Window {
     /// input session can restart the IME connection).
     last_text_input_configuration: Option<TextInputConfiguration>,
     focused_text_input: Option<FocusId>,
+    focus_bounds: SecondaryMap<FocusId, Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
@@ -2762,6 +2763,7 @@ impl Window {
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
+            focus_bounds: SecondaryMap::new(),
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
@@ -3113,6 +3115,15 @@ impl Window {
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
             self.focus(&handle, cx)
         }
+    }
+
+    /// Where the element tracking `handle` was last drawn.
+    pub fn focus_bounds(&self, handle: &FocusHandle) -> Option<Bounds<Pixels>> {
+        self.focus_bounds.get(handle.id).copied()
+    }
+
+    pub(crate) fn set_focus_bounds(&mut self, handle: &FocusHandle, bounds: Bounds<Pixels>) {
+        self.focus_bounds.insert(handle.id, bounds);
     }
 
     /// Move focus to previous tab stop.
