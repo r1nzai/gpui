@@ -1,4 +1,4 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 /* Functions useful for debugging:
 
 // A heat map color for debugging (blue -> cyan -> green -> yellow -> red).
@@ -116,6 +116,15 @@ struct Corners {
     top_right: f32,
     bottom_right: f32,
     bottom_left: f32,
+}
+
+fn corners_to_vec4(corners: Corners) -> vec4<f32> {
+    return vec4<f32>(corners.top_left, corners.top_right, corners.bottom_right,
+        corners.bottom_left);
+}
+
+fn vec4_to_corners(corners: vec4<f32>) -> Corners {
+    return Corners(corners.x, corners.y, corners.z, corners.w);
 }
 
 struct Edges {
@@ -270,7 +279,7 @@ fn srgba_to_linear(color: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(srgb_to_linear(color.rgb), color.a);
 }
 
-/// Hsla to linear RGBA conversion.
+/// Hsla to sRGBA conversion.
 fn hsla_to_rgba(hsla: Hsla) -> vec4<f32> {
     let h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
     let s = hsla.s;
@@ -414,13 +423,14 @@ struct PreparedBackground {
     tag: u32,
 }
 
-// The stops in the space they're interpolated in: `hsla_to_rgba` returns linear sRGB.
+// A stop in the space it's interpolated in: `hsla_to_rgba` returns sRGB, which
+// `ColorSpace::Srgb` mixes as it is.
 fn prepare_stop(background: Background, color: Hsla) -> vec4<f32> {
-    let linear = hsla_to_rgba(color);
+    let srgb = hsla_to_rgba(color);
     if (background.color_space == 1u) {
-        return linear_srgb_to_oklab(linear);
+        return linear_srgb_to_oklab(srgba_to_linear(srgb));
     }
-    return linear_to_srgba(linear);
+    return srgb;
 }
 
 fn prepare_background(background: Background) -> PreparedBackground {
@@ -525,9 +535,7 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
             color = gradient_color(prepared, background,
                 gradient_position(background, bounds, position));
             if (background.color_space == 1u) {
-                color = oklab_to_linear_srgb(color);
-            } else {
-                color = srgba_to_linear(color);
+                color = linear_to_srgba(oklab_to_linear_srgb(color));
             }
 
             // Dither to reduce banding in gradients (especially dark/alpha).
@@ -634,8 +642,22 @@ struct QuadVarying {
     @location(2) @interpolate(flat) background_color0: vec4<f32>,
     @location(3) @interpolate(flat) background_color1: vec4<f32>,
     @location(4) @interpolate(flat) background_tag: u32,
-    @location(5) @interpolate(flat) background_color2: vec4<f32>,
-    @location(6) @interpolate(flat) background_color3: vec4<f32>,
+    // What the fragment stage needs of the instance, so that it doesn't read the
+    // instance again for every pixel: where instances travel in a texture, that is a
+    // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
+    @location(5) @interpolate(flat) bounds: vec4<f32>,
+    @location(6) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(7) @interpolate(flat) border_widths: vec4<f32>,
+    // The four color stops' percentages.
+    @location(8) @interpolate(flat) background_stops: vec4<f32>,
+    // The background's color space and clip, the border style and the radial shape.
+    @location(9) @interpolate(flat) styles: vec4<u32>,
+    @location(10) @interpolate(flat) background_color2: vec4<f32>,
+    @location(11) @interpolate(flat) background_color3: vec4<f32>,
+    // The radial center, as fractions and offsets.
+    @location(12) @interpolate(flat) background_center: vec4<f32>,
+    // The gradient angle or pattern height, and the radii.
+    @location(13) @interpolate(flat) background_params: vec3<f32>,
 }
 
 @vertex
@@ -662,6 +684,20 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_color2 = background.color2;
     out.background_color3 = background.color3;
     out.background_tag = background.tag;
+    out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
+    out.corner_radii = corners_to_vec4(quad.corner_radii);
+    out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
+        quad.border_widths.bottom, quad.border_widths.left);
+    out.background_stops = vec4<f32>(
+        quad.background.colors[0].percentage, quad.background.colors[1].percentage,
+        quad.background.colors[2].percentage, quad.background.colors[3].percentage);
+    let radial = quad.background.radial;
+    out.background_center = vec4<f32>(radial.center_x_fraction, radial.center_y_fraction,
+        radial.center_x, radial.center_y);
+    out.background_params = vec3<f32>(quad.background.gradient_angle_or_pattern_height,
+        radial.radius_x, radial.radius_y);
+    out.styles = vec4<u32>(quad.background.color_space, quad.background_clip, quad.border_style,
+        radial.shape);
     return out;
 }
 
@@ -671,7 +707,23 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         return blend_color(input.background_color0, 1.0);
     }
 
-    let quad = load_quad(input.quad_id);
+    var quad: Quad;
+    quad.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    quad.corner_radii = vec4_to_corners(input.corner_radii);
+    quad.border_widths = Edges(input.border_widths.x, input.border_widths.y,
+        input.border_widths.z, input.border_widths.w);
+    quad.background_clip = input.styles.y;
+    quad.border_style = input.styles.z;
+    quad.background.tag = input.background_tag;
+    quad.background.color_space = input.styles.x;
+    quad.background.gradient_angle_or_pattern_height = input.background_params.x;
+    quad.background.colors[0].percentage = input.background_stops.x;
+    quad.background.colors[1].percentage = input.background_stops.y;
+    quad.background.colors[2].percentage = input.background_stops.z;
+    quad.background.colors[3].percentage = input.background_stops.w;
+    quad.background.radial = RadialGeometry(input.background_center.x, input.background_center.y,
+        input.background_center.z, input.background_center.w, input.background_params.y,
+        input.background_params.z, input.styles.w);
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_color2, input.background_color3, input.background_tag);
     // As in CSS, a background is laid out on the padding box and repeats under the border;
@@ -1121,6 +1173,16 @@ struct ShadowVarying {
     @location(3) @interpolate(flat) blur_r1: vec4<f32>,
     @location(4) @interpolate(flat) blur_exponent: vec4<f32>,
     @location(5) @interpolate(flat) blur_scale: vec4<f32>,
+    // What the fragment stage needs of the instance, so that it doesn't read the
+    // instance again for every pixel: where instances travel in a texture, that is a
+    // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
+    @location(6) @interpolate(flat) bounds: vec4<f32>,
+    @location(7) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(8) @interpolate(flat) shape_bounds: vec4<f32>,
+    @location(9) @interpolate(flat) shape_corner_radii: vec4<f32>,
+    // The blur radius, and whether the shadow is inset.
+    @location(10) @interpolate(flat) blur_radius_and_inset: vec2<f32>,
+    @location(11) @interpolate(flat) element_bounds: vec4<f32>,
 }
 
 struct PreparedBlurredRoundedRect {
@@ -1203,12 +1265,25 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     out.blur_r1 = blur.r1;
     out.blur_exponent = blur.exponent;
     out.blur_scale = blur.scale;
+    out.bounds = vec4<f32>(shadow.bounds.origin, shadow.bounds.size);
+    out.corner_radii = corners_to_vec4(shadow.corner_radii);
+    out.shape_bounds = vec4<f32>(shadow.shape_bounds.origin, shadow.shape_bounds.size);
+    out.shape_corner_radii = corners_to_vec4(shadow.shape_corner_radii);
+    out.blur_radius_and_inset = vec2<f32>(shadow.blur_radius, f32(shadow.inset));
+    out.element_bounds = vec4<f32>(shadow.element_bounds.origin, shadow.element_bounds.size);
     return out;
 }
 
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
-    let shadow = load_shadow(input.shadow_id);
+    var shadow: Shadow;
+    shadow.blur_radius = input.blur_radius_and_inset.x;
+    shadow.inset = u32(input.blur_radius_and_inset.y);
+    shadow.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    shadow.corner_radii = vec4_to_corners(input.corner_radii);
+    shadow.shape_bounds = Bounds(input.shape_bounds.xy, input.shape_bounds.zw);
+    shadow.shape_corner_radii = vec4_to_corners(input.shape_corner_radii);
+    shadow.element_bounds = Bounds(input.element_bounds.xy, input.element_bounds.zw);
 
     var alpha: f32;
     if (shadow.blur_radius == 0.0) {
@@ -1417,7 +1492,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
 
 struct Underline {
     order: u32,
-    pad: u32,
+    wave_thickness: f32,
     bounds: Bounds,
     content_mask: Bounds,
     color: Hsla,
@@ -1430,6 +1505,12 @@ struct UnderlineVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
     @location(1) @interpolate(flat) underline_id: u32,
+    // What the fragment stage needs of the instance, so that it doesn't read the
+    // instance again for every pixel: where instances travel in a texture, that is a
+    // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
+    @location(2) @interpolate(flat) bounds: vec4<f32>,
+    // The thickness, and the wave's thickness in device pixels.
+    @location(3) @interpolate(flat) thicknesses: vec2<f32>,
 }
 
 @vertex
@@ -1442,6 +1523,8 @@ fn vs_underline(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     out.position = to_device_position_impl(clipped.position);
     out.color = hsla_to_rgba(underline.color);
     out.underline_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, underline.wavy == 0u);
+    out.bounds = vec4<f32>(underline.bounds.origin, underline.bounds.size);
+    out.thicknesses = vec2<f32>(underline.thickness, underline.wave_thickness);
     return out;
 }
 
@@ -1454,12 +1537,15 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
         return blend_color(input.color, input.color.a);
     }
 
-    let underline = load_underline(input.underline_id);
+    var underline: Underline;
+    underline.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    underline.thickness = input.thicknesses.x;
+    underline.wave_thickness = input.thicknesses.y;
     let half_thickness = underline.thickness * 0.5;
 
     let st = (input.position.xy - underline.bounds.origin) / underline.bounds.size.y - vec2<f32>(0.0, 0.5);
-    let frequency = M_PI_F * WAVE_FREQUENCY * underline.thickness / underline.bounds.size.y;
-    let amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
+    let frequency = M_PI_F * WAVE_FREQUENCY * underline.wave_thickness / underline.bounds.size.y;
+    let amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
 
     let sine = sin(st.x * frequency) * amplitude;
     let dSine = cos(st.x * frequency) * amplitude * frequency;
@@ -1489,8 +1575,9 @@ struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
-    @location(2) @interpolate(flat) is_glyph: u32,
+    @location(2) @interpolate(flat) tile_texel_centers: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
+    @location(4) @interpolate(flat) is_glyph: u32,
 }
 
 @vertex
@@ -1505,12 +1592,16 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.color = hsla_to_rgba(sprite.color);
     out.is_glyph = select(0u, 1u, (sprite.mask & 0xffffu) == 0u);
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    out.tile_texel_centers = tile_texel_centers(sprite.tile);
     return out;
 }
 
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
+    // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
+    let tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    let sample = textureSample(t_sprite, s_sprite, tile_position).r;
     let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
 
     // Alpha clip after using the derivatives.
@@ -1540,6 +1631,22 @@ struct PolySpriteVarying {
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) sprite_id: u32,
     @location(2) @interpolate(flat) opacity: f32,
+    @location(3) @interpolate(flat) tile_texel_centers: vec4<f32>,
+    // What the fragment stage needs of the instance, so that it doesn't read the
+    // instance again for every pixel: where instances travel in a texture, that is a
+    // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
+    @location(4) @interpolate(flat) bounds: vec4<f32>,
+    @location(5) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(6) @interpolate(flat) grayscale: u32,
+}
+
+// The texture coordinates of the centers of a tile's first and last texels. Sampling between
+// them never reaches past the tile, so filtering doesn't blend in what's next to it in the atlas.
+fn tile_texel_centers(tile: AtlasTile) -> vec4<f32> {
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let first = vec2<f32>(tile.bounds.origin) + 0.5;
+    let last = vec2<f32>(tile.bounds.origin) + vec2<f32>(tile.bounds.size) - 0.5;
+    return vec4<f32>(first, last) / atlas_size.xyxy;
 }
 
 @vertex
@@ -1554,22 +1661,24 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
+    out.tile_texel_centers = tile_texel_centers(sprite.tile);
+    out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
+    out.corner_radii = corners_to_vec4(sprite.corner_radii);
+    out.grayscale = sprite.grayscale;
     return out;
 }
 
 // The image's color at a pixel: averaged over the texels under it where the image is drawn
-// smaller than it is.
-fn sample_image(tile_position: vec2<f32>, sprite_id: u32) -> vec4<f32> {
+// smaller than it is, never past its outermost texel centers.
+fn sample_image(tile_position: vec2<f32>, texel_centers: vec4<f32>) -> vec4<f32> {
     let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
     let footprint = abs(dpdx(tile_position)) + abs(dpdy(tile_position));
     let texels = footprint * atlas_size;
     if (all(texels <= vec2<f32>(1.01))) {
-        return textureSampleLevel(t_sprite, s_sprite, tile_position, 0.0);
+        return textureSampleLevel(t_sprite, s_sprite,
+            clamp(tile_position, texel_centers.xy, texel_centers.zw), 0.0);
     }
 
-    let tile = load_poly_sprite(sprite_id & ~SIMPLE_PRIMITIVE_FLAG).tile;
-    let low = (vec2<f32>(tile.bounds.origin) + 0.5) / atlas_size;
-    let high = (vec2<f32>(tile.bounds.origin + tile.bounds.size) - 0.5) / atlas_size;
     // Each tap blends two texels.
     let taps = vec2<i32>(select(clamp(ceil(texels * 0.5), vec2<f32>(2.0), vec2<f32>(8.0)),
         vec2<f32>(1.0), texels <= vec2<f32>(1.01)));
@@ -1577,7 +1686,7 @@ fn sample_image(tile_position: vec2<f32>, sprite_id: u32) -> vec4<f32> {
     for (var y = 0; y < taps.y; y++) {
         for (var x = 0; x < taps.x; x++) {
             let offset = (vec2<f32>(vec2<i32>(x, y)) + 0.5) / vec2<f32>(taps) - 0.5;
-            let at = clamp(tile_position + footprint * offset, low, high);
+            let at = clamp(tile_position + footprint * offset, texel_centers.xy, texel_centers.zw);
             let tap = textureSampleLevel(t_sprite, s_sprite, at, 0.0);
             sum += vec4<f32>(tap.rgb * tap.a, tap.a);
         }
@@ -1587,16 +1696,16 @@ fn sample_image(tile_position: vec2<f32>, sprite_id: u32) -> vec4<f32> {
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    var color = sample_image(input.tile_position, input.sprite_id);
+    var color = sample_image(input.tile_position, input.tile_texel_centers);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
     }
 
-    let sprite = load_poly_sprite(input.sprite_id);
-    if (sprite.grayscale != 0u) {
+    if (input.grayscale != 0u) {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
+        vec4_to_corners(input.corner_radii));
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 

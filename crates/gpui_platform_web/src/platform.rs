@@ -1,5 +1,6 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 use crate::CanvasFontFallback;
+use crate::clipboard_image::{ClipboardImageType, read_preferred_image};
 use crate::dispatcher::WebDispatcher;
 use crate::display::WebDisplay;
 use crate::events::EventListenerHandle;
@@ -10,12 +11,11 @@ use crate::window::WebWindow;
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
-    GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
-    WindowKind, WindowParams, popup::PopupNotSupportedError,
+    ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
+    ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, WindowAppearance, WindowKind,
+    WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -33,7 +33,6 @@ use wasm_bindgen::prelude::*;
 pub struct WebPlatform {
     browser_window: web_sys::Window,
     platform_info: gpui::PlatformInfo,
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
@@ -46,6 +45,7 @@ pub struct WebPlatform {
     cursor_visible: Rc<Cell<bool>>,
     last_cursor_css: Rc<Cell<&'static str>>,
     gestures: Rc<WebGestures>,
+    clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
 }
 
@@ -137,11 +137,7 @@ struct WebPlatformCallbacks {
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     quit: Option<Box<dyn FnMut() -> bool>>,
     reopen: Option<Box<dyn FnMut()>>,
-    app_menu_action: Option<Box<dyn FnMut(&dyn Action)>>,
-    will_open_app_menu: Option<Box<dyn FnMut()>>,
-    validate_app_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     keyboard_layout_change: Option<Box<dyn FnMut()>>,
-    thermal_state_change: Option<Box<dyn FnMut()>>,
 }
 
 impl WebPlatform {
@@ -176,8 +172,7 @@ impl WebPlatform {
             browser_window.clone(),
             allow_multi_threading,
         ));
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
         let text_system = Arc::new(WebTextSystem::new("IBM Plex Sans", canvas_font_fallback));
         let text_system: Arc<dyn PlatformTextSystem> = text_system;
         let active_display: Rc<dyn PlatformDisplay> =
@@ -197,7 +192,6 @@ impl WebPlatform {
         Self {
             browser_window,
             platform_info,
-            background_executor,
             foreground_executor,
             text_system,
             active_window: Rc::new(RefCell::new(None)),
@@ -210,6 +204,7 @@ impl WebPlatform {
             cursor_visible,
             last_cursor_css,
             gestures,
+            clipboard_image_preferences: RefCell::default(),
             _cursor_restore_listeners: cursor_restore_listeners,
         }
     }
@@ -310,10 +305,6 @@ impl Platform for WebPlatform {
         self.platform_info
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
-    }
-
     fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
         Some(self.gestures.clone())
     }
@@ -359,12 +350,6 @@ impl Platform for WebPlatform {
     fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<std::ffi::OsString>) {}
 
     fn activate(&self, _ignoring_other_apps: bool) {}
-
-    fn hide(&self) {}
-
-    fn hide_other_apps(&self) {}
-
-    fn unhide_other_apps(&self) {}
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         vec![self.active_display.clone()]
@@ -423,6 +408,7 @@ impl Platform for WebPlatform {
         let canvas = prepared_window.canvas;
         let canvas_for_cleanup = canvas.clone();
 
+        let window_bounds = params.window_bounds;
         let window = WebWindow::new(
             handle,
             params,
@@ -437,6 +423,11 @@ impl Platform for WebPlatform {
             Ok(window) => {
                 self.window_lifecycle.set(WebWindowLifecycle::Open);
                 *self.active_window.borrow_mut() = Some(handle);
+                match window_bounds {
+                    gpui::WindowBounds::Maximized(_) => window.zoom(),
+                    gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
+                    gpui::WindowBounds::Windowed(_) => {}
+                }
                 Ok(Box::new(window))
             }
             Err(error) => {
@@ -502,10 +493,6 @@ impl Platform for WebPlatform {
         receiver
     }
 
-    fn can_select_mixed_files_and_dirs(&self) -> bool {
-        false
-    }
-
     fn reveal_path(&self, _path: &Path) {}
 
     fn open_with_system(&self, _path: &Path) {}
@@ -518,34 +505,8 @@ impl Platform for WebPlatform {
         self.callbacks.borrow_mut().reopen = Some(callback);
     }
 
-    // Browsers expose no system sleep or wake signal; the nearest thing is the
-    // Page Visibility API, which drives `WindowVisibility` instead.
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
-
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
-        self.callbacks.borrow_mut().app_menu_action = Some(callback);
-    }
-
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        self.callbacks.borrow_mut().will_open_app_menu = Some(callback);
-    }
-
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        self.callbacks.borrow_mut().validate_app_menu_command = Some(callback);
-    }
-
-    fn thermal_state(&self) -> ThermalState {
-        ThermalState::Nominal
-    }
-
-    fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>) {
-        self.callbacks.borrow_mut().thermal_state_change = Some(callback);
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
@@ -619,6 +580,10 @@ impl Platform for WebPlatform {
         None
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        *self.clipboard_image_preferences.borrow_mut() = preferences;
+    }
+
     fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
         let navigator = self.browser_window.navigator();
         // `navigator.clipboard` is undefined outside secure contexts; probing
@@ -633,6 +598,7 @@ impl Platform for WebPlatform {
         // user activation (e.g. the click on a context-menu item) that
         // triggered this read.
         let read = navigator.clipboard().read();
+        let preferences = self.clipboard_image_preferences.borrow().clone();
         self.foreground_executor.spawn(async move {
             let items = wasm_bindgen_futures::JsFuture::from(read)
                 .await
@@ -641,33 +607,45 @@ impl Platform for WebPlatform {
             let mut saw_unsupported_type = false;
             for item in js_sys::Array::from(&items).iter() {
                 let item: web_sys::ClipboardItem = item.unchecked_into();
-                for mime_type in item.types().iter() {
-                    let Some(mime_type) = mime_type.as_string() else {
+                let mut image_types = Vec::new();
+                for type_key in item.types().iter() {
+                    let Some(type_key) = type_key.as_string() else {
                         continue;
                     };
                     // Only fetch blobs for types we can convert; copies from
                     // other web apps routinely carry `text/html` and
                     // `web application/...` custom formats whose `getType`
                     // fetches would be wasted or rejected.
-                    if mime_type == "text/plain" {
-                        match read_clipboard_item_text(&item, &mime_type).await {
+                    if type_key == "text/plain" {
+                        match read_clipboard_item_text(&item, &type_key).await {
                             Ok(text) if !text.is_empty() => {
                                 entries.push(ClipboardEntry::String(ClipboardString::new(text)));
                             }
                             Ok(_) => {}
-                            Err(error) => log_clipboard_entry_error(&mime_type, &error),
+                            Err(error) => log_clipboard_entry_error(&type_key, &error),
                         }
-                    } else if let Some(format) = ImageFormat::from_mime_type(&mime_type) {
-                        match read_clipboard_item_bytes(&item, &mime_type).await {
-                            Ok(bytes) => {
-                                entries
-                                    .push(ClipboardEntry::Image(Image::from_bytes(format, bytes)));
-                            }
-                            Err(error) => log_clipboard_entry_error(&mime_type, &error),
-                        }
-                    } else {
-                        saw_unsupported_type = true;
+                        continue;
                     }
+                    let Some(image_type) = ClipboardImageType::parse(type_key, entries.len())
+                    else {
+                        saw_unsupported_type = true;
+                        continue;
+                    };
+                    image_types.push(image_type);
+                }
+
+                let image = read_preferred_image(image_types, &preferences, async |type_key| {
+                    match read_clipboard_item_bytes(&item, type_key).await {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => {
+                            log_clipboard_entry_error(type_key, &error);
+                            None
+                        }
+                    }
+                })
+                .await;
+                if let Some((entry_index, image)) = image {
+                    entries.insert(entry_index, ClipboardEntry::Image(image));
                 }
             }
             if !entries.is_empty() {
@@ -710,10 +688,6 @@ impl Platform for WebPlatform {
         Box::new(WebKeyboardLayout)
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(DummyKeyboardMapper)
-    }
-
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.callbacks.borrow_mut().keyboard_layout_change = Some(callback);
     }
@@ -736,17 +710,17 @@ fn clipboard_read_rejection_error(error: JsValue) -> ClipboardReadError {
 
 async fn read_clipboard_item_blob(
     item: &web_sys::ClipboardItem,
-    mime_type: &str,
+    type_key: &str,
 ) -> Result<web_sys::Blob, JsValue> {
-    let blob = wasm_bindgen_futures::JsFuture::from(item.get_type(mime_type)).await?;
+    let blob = wasm_bindgen_futures::JsFuture::from(item.get_type(type_key)).await?;
     Ok(blob.unchecked_into())
 }
 
 async fn read_clipboard_item_text(
     item: &web_sys::ClipboardItem,
-    mime_type: &str,
+    type_key: &str,
 ) -> Result<String, JsValue> {
-    let blob = read_clipboard_item_blob(item, mime_type).await?;
+    let blob = read_clipboard_item_blob(item, type_key).await?;
     let text = wasm_bindgen_futures::JsFuture::from(blob.text()).await?;
     text.as_string()
         .ok_or_else(|| JsValue::from_str("blob text is not a string"))
@@ -754,9 +728,9 @@ async fn read_clipboard_item_text(
 
 async fn read_clipboard_item_bytes(
     item: &web_sys::ClipboardItem,
-    mime_type: &str,
+    type_key: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    let blob = read_clipboard_item_blob(item, mime_type).await?;
+    let blob = read_clipboard_item_blob(item, type_key).await?;
     read_blob_bytes(&blob).await
 }
 
@@ -779,9 +753,9 @@ pub(crate) fn js_error_message(error: &JsValue) -> String {
         .unwrap_or_else(|| "unknown browser error".to_string())
 }
 
-fn log_clipboard_entry_error(mime_type: &str, error: &JsValue) {
+fn log_clipboard_entry_error(type_key: &str, error: &JsValue) {
     log::warn!(
-        "failed to read clipboard entry with type {mime_type}: {}",
+        "failed to read clipboard entry with type {type_key}: {}",
         js_error_message(error)
     );
 }

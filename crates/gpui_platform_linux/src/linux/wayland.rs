@@ -1,4 +1,4 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 mod client;
 mod clipboard;
 mod cursor;
@@ -8,7 +8,7 @@ mod serial;
 mod window;
 
 /// Contains Types for configuring layer_shell surfaces.
-pub mod layer_shell;
+mod layer_shell;
 
 pub(crate) use client::*;
 

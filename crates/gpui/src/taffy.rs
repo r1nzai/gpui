@@ -1,7 +1,9 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 use crate::{
-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
-    Point, Size, Style, Window, size,
+    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
+    Style, Window,
+    element::PathHash,
+    size,
     util::{round_stroke_to_device_pixel, round_to_device_pixel, snap_position, to_layout_unit},
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
@@ -9,7 +11,7 @@ use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
 use taffy::{
-    TaffyTree, TraversePartialTree as _,
+    ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
     prelude::{max_content, min_content},
     style::AvailableSpace as TaffyAvailableSpace,
@@ -33,7 +35,16 @@ trait Measure: Any {
         final_layout: bool,
         window: &mut Window,
         cx: &mut App,
-    ) -> Size<Pixels>;
+    ) -> LeafMeasurement;
+}
+
+/// What a measure function found for a leaf node's content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LeafMeasurement {
+    pub size: Size<Pixels>,
+    /// The distance from the top of the content to its first baseline, such as that of
+    /// the first line of text. Flex items aligned with `items_baseline` line up on it.
+    pub first_baseline: Option<Pixels>,
 }
 
 /// Replaces `previous` in place when it already holds a `KeyedMeasure<K, F>`, returning
@@ -58,7 +69,7 @@ where
             bool,
             &mut Window,
             &mut App,
-        ) -> Size<Pixels>
+        ) -> LeafMeasurement
         + 'static,
 {
     let previous: &mut Box<dyn Measure> = previous;
@@ -82,7 +93,7 @@ where
             bool,
             &mut Window,
             &mut App,
-        ) -> Size<Pixels>
+        ) -> LeafMeasurement
         + 'static,
 {
     let measure: Box<dyn Measure> = Box::new(KeyedMeasure { key, measure });
@@ -107,7 +118,7 @@ where
             bool,
             &mut Window,
             &mut App,
-        ) -> Size<Pixels>
+        ) -> LeafMeasurement
         + 'static,
 {
     fn measure(
@@ -117,7 +128,7 @@ where
         final_layout: bool,
         window: &mut Window,
         cx: &mut App,
-    ) -> Size<Pixels> {
+    ) -> LeafMeasurement {
         (self.measure)(
             &self.key,
             known_dimensions,
@@ -129,7 +140,7 @@ where
     }
 }
 
-pub struct TaffyLayoutEngine {
+pub(crate) struct TaffyLayoutEngine {
     taffy: TaffyTree,
     /// Kept outside of Taffy, whose context map hashes every access and marks a node dirty
     /// whenever its context is replaced.
@@ -137,11 +148,18 @@ pub struct TaffyLayoutEngine {
     /// Keeps layout nodes alive from one frame to the next, so Taffy's layout cache can
     /// skip subtrees whose styles and children didn't change.
     cache: LayoutCache,
-    absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
-    /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
-    absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
+    absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+}
+
+/// Where a node ended up in window coordinates, computed from its ancestors' layouts.
+#[derive(Clone, Copy)]
+struct AbsoluteLayout {
+    /// Pixel-snapped bounds in logical pixels.
+    bounds: Bounds<Pixels>,
+    /// Unrounded border-box top-left in device pixels, which children are placed from.
+    outer_origin: Point<f32>,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -151,8 +169,9 @@ pub struct TaffyLayoutEngine {
 /// a reused node's style, children and measure function are always brought up to date.
 #[derive(Default)]
 struct LayoutScope {
-    /// How many of `nodes` were requested this frame.
+    /// How many of `nodes` were requested in `frame`.
     requested: usize,
+    frame: u64,
     nodes: SmallVec<[NodeId; 4]>,
 }
 
@@ -165,9 +184,10 @@ struct CachedNode {
     stretched: bool,
 }
 
-#[derive(Default)]
 struct LayoutCache {
     scopes: FxHashMap<PathHash, LayoutScope>,
+    /// Scopes requested for the first time during the current frame.
+    requested_scopes: Vec<PathHash>,
     nodes: SecondaryMap<DefaultKey, CachedNode>,
     /// Nodes no element requested last frame, detached from the tree. A request that
     /// misses reuses one before allocating, and those still unused at the end of this
@@ -178,6 +198,19 @@ struct LayoutCache {
     scale_factor: Option<f32>,
 }
 
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self {
+            scopes: FxHashMap::default(),
+            requested_scopes: Vec::new(),
+            nodes: SecondaryMap::new(),
+            free_nodes: Vec::new(),
+            frame: 1,
+            scale_factor: None,
+        }
+    }
+}
+
 fn node_key(id: NodeId) -> DefaultKey {
     KeyData::from_ffi(id.into()).into()
 }
@@ -185,15 +218,14 @@ fn node_key(id: NodeId) -> DefaultKey {
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
 
 impl TaffyLayoutEngine {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut taffy = TaffyTree::new();
         taffy.disable_rounding();
         TaffyLayoutEngine {
             taffy,
             contexts: SecondaryMap::new(),
             cache: LayoutCache::default(),
-            absolute_layout_bounds: FxHashMap::default(),
-            absolute_outer_origins: FxHashMap::default(),
+            absolute_layouts: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
         }
@@ -205,8 +237,7 @@ impl TaffyLayoutEngine {
         self.taffy.clear();
         self.contexts.clear();
         self.cache = LayoutCache::default();
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
+        self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
 
@@ -229,16 +260,28 @@ impl TaffyLayoutEngine {
         self.taffy.total_node_count()
     }
 
-    /// Ends the frame: nodes that weren't requested during it are evicted.
-    pub fn clear(&mut self) {
+    /// Ends a full frame: nodes that weren't requested during it are evicted.
+    pub(crate) fn clear(&mut self) {
         self.cache
-            .evict_unrequested(&mut self.taffy, &mut self.contexts);
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
+            .evict_unrequested(&mut self.taffy, &mut self.contexts, None);
+        self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
 
-    pub fn request_layout(
+    /// Ends a frame where reused cached views kept their layout nodes: evicts only
+    /// unrequested nodes from scopes requested this frame or explicitly dropped.
+    pub(crate) fn clear_dropping(&mut self, dropped: &[PathHash]) {
+        self.cache
+            .evict_unrequested(&mut self.taffy, &mut self.contexts, Some(dropped));
+        self.absolute_layouts.clear();
+        self.computed_layouts.clear();
+    }
+
+    pub(crate) fn requested_scope_count(&self) -> usize {
+        self.cache.requested_scopes.len()
+    }
+
+    pub(crate) fn request_layout(
         &mut self,
         scope: PathHash,
         style: &Style,
@@ -273,7 +316,7 @@ impl TaffyLayoutEngine {
                 bool,
                 &mut Window,
                 &mut App,
-            ) -> Size<Pixels>
+            ) -> LeafMeasurement
             + 'static,
     {
         let id = self.acquire_node(scope, style, rem_size, scale_factor, &[]);
@@ -313,7 +356,13 @@ impl TaffyLayoutEngine {
         let cache = &mut self.cache;
 
         let frame = cache.frame;
-        let scope = cache.scopes.entry(scope).or_default();
+        let scope_hash = scope;
+        let scope = cache.scopes.entry(scope_hash).or_default();
+        if scope.frame != frame {
+            scope.frame = frame;
+            scope.requested = 0;
+            cache.requested_scopes.push(scope_hash);
+        }
         let ordinal = scope.requested;
         scope.requested += 1;
         let id = if let Some(&id) = scope.nodes.get(ordinal) {
@@ -366,7 +415,7 @@ impl TaffyLayoutEngine {
     }
 
     /// A node's width as last computed, unsnapped.
-    pub fn computed_width(&self, id: LayoutId, scale_factor: f32) -> Pixels {
+    pub(crate) fn computed_width(&self, id: LayoutId, scale_factor: f32) -> Pixels {
         let layout = self.taffy.layout(id.0).expect(EXPECT_MESSAGE);
         Pixels(layout.size.width / scale_factor)
     }
@@ -377,7 +426,7 @@ impl TaffyLayoutEngine {
     /// root element on the web, which stretches to fill the initial containing
     /// block (the viewport) unless given an explicit size. Explicitly styled
     /// dimensions are preserved.
-    pub fn stretch_auto_size_to_fill(
+    pub(crate) fn stretch_auto_size_to_fill(
         &mut self,
         id: LayoutId,
         size: Size<Pixels>,
@@ -454,7 +503,7 @@ impl TaffyLayoutEngine {
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
-    pub fn compute_layout(
+    pub(crate) fn compute_layout(
         &mut self,
         id: LayoutId,
         available_space: Size<AvailableSpace>,
@@ -489,8 +538,7 @@ impl TaffyLayoutEngine {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
-                self.absolute_layout_bounds.remove(&id);
-                self.absolute_outer_origins.remove(&id);
+                self.absolute_layouts.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -522,7 +570,8 @@ impl TaffyLayoutEngine {
                 available_space.into(),
                 |input, id, _, style| {
                     let node_context = contexts.get_mut(node_key(id));
-                    taffy::compute_leaf_layout(
+                    let mut first_baseline = None;
+                    let mut output = taffy::compute_leaf_layout(
                         input,
                         style,
                         |_, _| 0.0,
@@ -531,15 +580,16 @@ impl TaffyLayoutEngine {
                                 return taffy::geometry::Size::default();
                             };
 
+                            let to_logical = |d| logical_measurement_limit(d, scale_factor);
                             let known_dimensions = Size {
-                                width: known_dimensions.width.map(|e| Pixels(e / scale_factor)),
-                                height: known_dimensions.height.map(|e| Pixels(e / scale_factor)),
+                                width: known_dimensions.width.map(to_logical),
+                                height: known_dimensions.height.map(to_logical),
                             };
 
                             let available_space: Size<AvailableSpace> = available_space.into();
                             let untransform = |ev: AvailableSpace| match ev {
                                 AvailableSpace::Definite(pixels) => {
-                                    AvailableSpace::Definite(Pixels(pixels.0 / scale_factor))
+                                    AvailableSpace::Definite(to_logical(pixels.0))
                                 }
                                 AvailableSpace::MinContent => AvailableSpace::MinContent,
                                 AvailableSpace::MaxContent => AvailableSpace::MaxContent,
@@ -550,16 +600,28 @@ impl TaffyLayoutEngine {
                             );
 
                             let final_layout = input.run_mode == taffy::RunMode::PerformLayout;
-                            let measured_size = node_context.measure(
+                            let LeafMeasurement {
+                                size,
+                                first_baseline: measured_baseline,
+                            } = node_context.measure(
                                 known_dimensions,
                                 available_space,
                                 final_layout,
                                 window,
                                 cx,
                             );
-                            snap_measured_size_to_device_pixels(measured_size, scale_factor).into()
+                            first_baseline = measured_baseline
+                                .map(|baseline| round_to_device_pixel(baseline.0, scale_factor));
+                            snap_measured_size_to_device_pixels(size, scale_factor).into()
                         },
-                    )
+                    );
+                    // The measured content starts below the node's top padding and border.
+                    let inset = |edge: taffy::style::LengthPercentage| {
+                        edge.resolve_or_zero(input.parent_size.width, |_, _| 0.0)
+                    };
+                    let content_top = inset(style.padding.top) + inset(style.border.top);
+                    output.baselines.first = first_baseline.map(|baseline| content_top + baseline);
+                    output
                 },
             )
             .expect(EXPECT_MESSAGE);
@@ -628,61 +690,75 @@ impl TaffyLayoutEngine {
     //    guaranteed.
     //
     // We apply absolute edge rounding for each element's outer box in
-    // post-layout rounding to preserve closure. Border and padding widths
-    // are not touched by post-layout rounding; they keep their pre-layout
-    // rounded value so that they remain stable under translation.
+    // post-layout rounding to preserve closure. Absolute border and padding
+    // lengths keep their pre-layout snapped values regardless of position.
     //
-    // This gives both closure and translation stability in the case that
-    // all local metrics are integer device-pixel lengths. Pre-layout
-    // rounding covers that in most cases. The exception is metrics
-    // resolved by layout relationships, such as percentages. Outer box
-    // edges will still close globally, and painted border widths are still
-    // snapped independently, but the raw content-box origin can carry a
-    // 1dp residual into descendants.
+    // The distance between snapped edges can nevertheless differ from
+    // the resolved padding by a device pixel. For example, -0.5 and 1.5
+    // snap to 0 and 1. Scroll containers and lists use these distances
+    // so their content bounds agree with the snapped positions of children.
+
+    pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
+        self.absolute_layout(id, scale_factor).bounds
+    }
 
     /// The element's outer box as laid out, before snapping to device pixels, its origin in CSS's
     /// layout unit, as Chrome's centring leaves it.
-    pub fn layout_bounds_unsnapped(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        self.layout_bounds(id, scale_factor);
-        let origin = self.absolute_outer_origins[&id].map(|v| (v * 64.0).floor() / 64.0);
+    pub(crate) fn layout_bounds_unsnapped(
+        &mut self,
+        id: LayoutId,
+        scale_factor: f32,
+    ) -> Bounds<Pixels> {
+        let origin = self
+            .absolute_layout(id, scale_factor)
+            .outer_origin
+            .map(|v| (v * 64.0).floor() / 64.0);
         let size = Size::from(self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size);
         (Bounds { origin, size } / scale_factor).map(Pixels)
     }
 
-    pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
-            return layout;
+    pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
+        let origin = self.absolute_layout(id, scale_factor).outer_origin;
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let far = origin + Point::from(Size::from(layout.size));
+        let padding = layout.padding;
+        let span = |start, end| Pixels((snap_position(end) - snap_position(start)) / scale_factor);
+        Edges {
+            top: span(origin.y, origin.y + padding.top),
+            right: span(far.x - padding.right, far.x),
+            bottom: span(far.y - padding.bottom, far.y),
+            left: span(origin.x, origin.x + padding.left),
+        }
+    }
+
+    fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
+        if let Some(layout) = self.absolute_layouts.get(&id) {
+            return *layout;
         }
 
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let layout_location = layout.location;
-        let layout_size = layout.size;
-        let parent = self.taffy.parent(id.0);
-
-        let absolute_outer_origin = match parent {
+        let layout_location = Point::from(layout.location);
+        let layout_size = Size::from(layout.size);
+        let outer_origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
-                let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = *self
-                    .absolute_outer_origins
-                    .get(&parent_id)
-                    .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+                self.absolute_layout(parent_id.into(), scale_factor)
+                    .outer_origin
+                    + layout_location
             }
-            None => Point::from(layout_location),
+            None => layout_location,
         };
-        self.absolute_outer_origins
-            .insert(id, absolute_outer_origin);
 
-        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
+        let outer_far = outer_origin + Point::from(layout_size);
         let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(snap_position),
-            absolute_far.map(snap_position),
+            outer_origin.map(snap_position),
+            outer_far.map(snap_position),
         );
-
-        let bounds = (snapped_bounds / scale_factor).map(Pixels);
-        self.absolute_layout_bounds.insert(id, bounds);
-        bounds
+        let layout = AbsoluteLayout {
+            bounds: (snapped_bounds / scale_factor).map(Pixels),
+            outer_origin,
+        };
+        self.absolute_layouts.insert(id, layout);
+        layout
     }
 }
 
@@ -691,18 +767,45 @@ impl LayoutCache {
         &mut self,
         taffy: &mut TaffyTree,
         contexts: &mut SecondaryMap<DefaultKey, NodeContext>,
+        dropped: Option<&[PathHash]>,
     ) {
         for id in self.free_nodes.drain(..) {
             self.nodes.remove(node_key(id));
             taffy.remove(id).expect(EXPECT_MESSAGE);
         }
 
+        let frame = self.frame;
         let free_nodes = &mut self.free_nodes;
-        self.scopes.retain(|_, scope| {
-            let requested = std::mem::take(&mut scope.requested);
-            free_nodes.extend(scope.nodes.drain(requested..));
-            requested > 0
-        });
+        match dropped {
+            Some(dropped) => {
+                for scope_hash in self.requested_scopes.iter().chain(dropped) {
+                    let Some(scope) = self.scopes.get_mut(scope_hash) else {
+                        continue;
+                    };
+                    let requested = if scope.frame == frame {
+                        scope.requested
+                    } else {
+                        0
+                    };
+                    free_nodes.extend(scope.nodes.drain(requested..));
+                    if requested == 0 {
+                        self.scopes.remove(scope_hash);
+                    }
+                }
+            }
+            None => {
+                self.scopes.retain(|_, scope| {
+                    let requested = if scope.frame == frame {
+                        scope.requested
+                    } else {
+                        0
+                    };
+                    free_nodes.extend(scope.nodes.drain(requested..));
+                    requested > 0
+                });
+            }
+        }
+        self.requested_scopes.clear();
 
         // Every node an element requested this frame had its children set to nodes also
         // requested this frame, so an unrequested node's parent is unrequested too (or it
@@ -750,12 +853,35 @@ impl From<LayoutId> for NodeId {
     }
 }
 
+// A leaf given the device pixels it requested must still fit. Division can
+// round down (36 / 1.2 = 29.999998), even though 30 * 1.2 rounds to 36.
+fn logical_measurement_limit(device: f32, scale_factor: f32) -> Pixels {
+    let logical = device / scale_factor;
+    let next = logical.next_up();
+    Pixels(if next * scale_factor == device {
+        next
+    } else {
+        logical
+    })
+}
+
 // Heights stay fractional, as CSS stacks line boxes (16.8px lines don't drift a pixel every few
 // lines); widths round up to CSS's layout unit, 1/64 of a device pixel, as Chrome sizes content,
 // so text measured into its own width never wraps.
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
     Size {
-        width: (size.width.0.max(0.0) * scale_factor * 64.0).ceil() / 64.0,
+        width: {
+            let logical = size.width.0.max(0.0);
+            let units = logical * scale_factor * 64.0;
+            // Conversely, returning the given limit must not request another unit when
+            // multiplication rounds up (27 / 1.2 * 1.2 = 27.000002).
+            let floor = units.floor() / 64.0;
+            if floor / scale_factor == logical {
+                floor
+            } else {
+                units.ceil() / 64.0
+            }
+        },
         height: to_layout_unit(size.height.0.max(0.0), scale_factor),
     }
 }
@@ -1157,10 +1283,11 @@ mod tests {
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
         InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, TestAppContext, div, px,
+        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, div, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
         rems,
     };
+    use proptest::prelude::*;
     use std::{cell::Cell, rc::Rc};
 
     type Frame = Box<dyn Fn(&mut Window) -> AnyElement>;
@@ -1183,14 +1310,13 @@ mod tests {
         assert_frames_match_uncached_with(cx, frames, |_| {}, |_| ());
     }
 
-    /// Like [`assert_frames_match_uncached`], running `before_cached` before and
-    /// `after_cached` after each cached frame draw and returning the observations.
+    /// Observes each frame after drawing it with retained and rebuilt layout nodes.
     fn assert_frames_match_uncached_with<T>(
         cx: &mut TestAppContext,
         frames: Vec<Frame>,
         mut before_cached: impl FnMut(&Window),
-        mut after_cached: impl FnMut(&Window) -> T,
-    ) -> Vec<T> {
+        mut after_draw: impl FnMut(&Window) -> T,
+    ) -> Vec<[T; 2]> {
         let frames = Rc::new(frames);
         let frame = Rc::new(Cell::new(0));
         let windows = [false, true].map(|rebuild| {
@@ -1214,7 +1340,7 @@ mod tests {
                     }
                     window.refresh();
                     window.draw(cx).clear(cx);
-                    let observation = (!rebuild).then(|| after_cached(window));
+                    let observation = after_draw(window);
                     let mut bounds = window
                         .rendered_frame
                         .debug_bounds
@@ -1231,7 +1357,7 @@ mod tests {
                 "frame {index} has no debug selectors"
             );
             assert_eq!(cached.0, uncached.0, "frame {index}");
-            observations.push(cached.1.expect("cached window observation"));
+            observations.push([cached.1, uncached.1]);
         }
         observations
     }
@@ -1421,7 +1547,7 @@ mod tests {
         // Opening the window draws the first frame, so drawing it again measures nothing.
         let measured = measurements
             .iter()
-            .map(|count| *count > 0)
+            .map(|[count, _]| *count > 0)
             .collect::<Vec<_>>();
         assert_eq!(
             measured,
@@ -1542,12 +1668,184 @@ mod tests {
         );
         let measured = measurements
             .iter()
-            .map(|count| *count > 0)
+            .map(|[count, _]| *count > 0)
             .collect::<Vec<_>>();
         assert_eq!(
             measured, expected,
             "text measurements per frame: {measurements:?}"
         );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum TextChange {
+        Repeat,
+        Move,
+        Resize,
+        Replace,
+        ResizeFont,
+        LineHeight,
+        Align,
+        Clamp,
+        Ellipsis,
+        Scale,
+        Reset,
+    }
+
+    #[gpui::property_test]
+    fn retained_text_matches_rebuilt_frames(
+        cx: &mut TestAppContext,
+        hold_layouts: bool,
+        #[strategy = prop::collection::vec(prop::sample::select(vec![
+            TextChange::Repeat, TextChange::Move, TextChange::Resize, TextChange::Replace,
+            TextChange::ResizeFont, TextChange::LineHeight, TextChange::Align,
+            TextChange::Clamp, TextChange::Ellipsis, TextChange::Scale, TextChange::Reset,
+        ]), 3..8)]
+        changes: Vec<TextChange>,
+    ) {
+        #[derive(Default, Clone, Copy)]
+        struct Inputs {
+            moved: bool,
+            narrow: bool,
+            replaced: bool,
+            large: bool,
+            tall: bool,
+            align: TextAlign,
+            clamp: bool,
+            ellipsis: bool,
+            scaled: bool,
+        }
+
+        let current = Rc::new(Cell::new(None));
+        let mut inputs = Inputs::default();
+        let mut frames = Vec::new();
+        for change in std::iter::once(TextChange::Repeat).chain(changes) {
+            match change {
+                TextChange::Repeat => {}
+                TextChange::Move => inputs.moved ^= true,
+                TextChange::Resize => inputs.narrow ^= true,
+                TextChange::Replace => inputs.replaced ^= true,
+                TextChange::ResizeFont => inputs.large ^= true,
+                TextChange::LineHeight => inputs.tall ^= true,
+                TextChange::Align => {
+                    inputs.align = match inputs.align {
+                        TextAlign::Left => TextAlign::Center,
+                        TextAlign::Center => TextAlign::Right,
+                        TextAlign::Right => TextAlign::Left,
+                    }
+                }
+                TextChange::Clamp => inputs.clamp ^= true,
+                TextChange::Ellipsis => inputs.ellipsis ^= true,
+                TextChange::Scale => inputs.scaled ^= true,
+                TextChange::Reset => inputs = Inputs::default(),
+            }
+            let current = current.clone();
+            frames.push(frame(move |window| {
+                window.set_scale_factor(if inputs.scaled { 1.25 } else { 1. });
+                let text = StyledText::new(if inputs.replaced {
+                    "🙂 alpha beta\nnext"
+                } else {
+                    "abcd alpha beta\nnext"
+                });
+                current.set(Some(text.layout().clone()));
+                let mut wrapper = div()
+                    .debug_selector(|| "text".into())
+                    .w(px(if inputs.narrow { 52. } else { 155. }))
+                    .text_size(px(if inputs.large { 20. } else { 14. }))
+                    .line_height(px(if inputs.tall { 28. } else { 19. }))
+                    .text_align(inputs.align);
+                if inputs.clamp {
+                    wrapper = wrapper.line_clamp(2);
+                }
+                if inputs.ellipsis {
+                    wrapper = wrapper.text_ellipsis();
+                }
+                div()
+                    .p(px(if inputs.moved { 17. } else { 0. }))
+                    .child(wrapper.child(text))
+                    .into_any_element()
+            }));
+        }
+        let snapshot = |layout: &TextLayout| {
+            let text = layout.text();
+            let positions = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .map(|index| {
+                    let position = layout.position_for_index(index).unwrap();
+                    (position, layout.index_for_position(position))
+                })
+                .collect::<Vec<_>>();
+            (
+                text,
+                layout.wrapped_text(),
+                layout.bounds(),
+                layout.line_height(),
+                positions,
+            )
+        };
+        let observations = assert_frames_match_uncached_with(
+            cx,
+            frames,
+            |_| {},
+            |_| {
+                let layout = current.take().unwrap();
+                (snapshot(&layout), hold_layouts.then_some(layout))
+            },
+        );
+        for (ix, [(cached, retained), (rebuilt, _)]) in observations.into_iter().enumerate() {
+            assert_eq!(cached, rebuilt, "frame {ix}");
+            if let Some(retained) = retained {
+                assert_eq!(snapshot(&retained), cached, "retained frame {ix}");
+            }
+        }
+    }
+
+    #[crate::test]
+    fn text_fits_its_measured_width_at_fractional_scale(cx: &mut TestAppContext) {
+        // The test font advances each digit by 0.6 em. At 1.2x the two
+        // digits need exactly 36 and 27 device pixels, respectively.
+        for (font_size, device_width) in [(25., 36.), (18.75, 27.)] {
+            let label = frame(move |window| {
+                window.set_scale_factor(1.2);
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .debug_selector(|| "label".into())
+                            .text_size(px(font_size))
+                            .line_height(px(40.))
+                            .child("15"),
+                    )
+                    .into_any_element()
+            });
+            assert_frames_match_uncached_with(
+                cx,
+                vec![label],
+                |_| {},
+                |window| {
+                    let bounds = window.rendered_frame.debug_bounds["label"];
+                    assert_eq!(bounds.size, size(px(device_width / 1.2), px(40.)));
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn measurement_limit_is_the_largest_size_that_fits() {
+        for scale in [1., 1.2, 1.25, 1.3, 1.5, 1.75, 2.] {
+            for device in 1..=4096 {
+                let device = device as f32;
+                let limit = logical_measurement_limit(device, scale);
+                let width =
+                    |width| snap_measured_size_to_device_pixels(size(width, px(0.)), scale).width;
+                assert_eq!(width(limit), device, "scale {scale}");
+                let past = width(px(limit.0.next_up()));
+                assert_eq!(past, device + 1. / 64., "scale {scale}");
+            }
+        }
     }
 
     #[crate::test]
@@ -1600,7 +1898,7 @@ mod tests {
         );
         let measured = measurements
             .iter()
-            .map(|count| *count > 0)
+            .map(|[count, _]| *count > 0)
             .collect::<Vec<_>>();
         assert_eq!(
             measured,
@@ -1618,6 +1916,7 @@ mod tests {
         let mut node_counts = Vec::new();
         for _ in 0..20 {
             root.update(cx, |tree, cx| tree.churn_element_ids(cx));
+            cx.run_frame();
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
                     window.draw(cx).clear(cx);
@@ -1632,6 +1931,94 @@ mod tests {
             node_counts.windows(2).all(|pair| pair[0] == pair[1]),
             "{node_counts:?}"
         );
+    }
+
+    #[crate::test]
+    fn baseline_aligned_items_align_the_first_line_of_their_text(cx: &mut TestAppContext) {
+        struct Item {
+            font_size: f32,
+            line_height: f32,
+            padding_top: f32,
+        }
+        let items = Rc::new([
+            Item {
+                font_size: 10.,
+                line_height: 10.,
+                padding_top: 0.,
+            },
+            Item {
+                font_size: 32.,
+                line_height: 32.,
+                padding_top: 0.,
+            },
+            Item {
+                font_size: 16.,
+                line_height: 24.,
+                padding_top: 7.,
+            },
+        ]);
+        let selector = |index: usize| format!("item-{index}");
+        let row = {
+            let items = items.clone();
+            frame(move |_| {
+                div()
+                    .flex()
+                    .items_baseline()
+                    .children(items.iter().enumerate().map(|(index, item)| {
+                        let Item {
+                            font_size,
+                            line_height,
+                            padding_top,
+                        } = *item;
+                        div()
+                            .pt(px(padding_top))
+                            .text_size(px(font_size))
+                            .line_height(px(line_height))
+                            .debug_selector(|| selector(index))
+                            .child("Baseline")
+                    }))
+                    .into_any_element()
+            })
+        };
+        let baselines = assert_frames_match_uncached_with(
+            cx,
+            vec![row],
+            |_| {},
+            |window| {
+                let font_id = window
+                    .text_system()
+                    .resolve_font(&window.text_style().font());
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        let Item {
+                            font_size,
+                            line_height,
+                            padding_top,
+                        } = *item;
+                        let bounds = window.rendered_frame.debug_bounds[&selector(index)];
+                        let offset = window.text_system().baseline_offset(
+                            font_id,
+                            px(font_size),
+                            px(line_height),
+                            window.scale_factor(),
+                        );
+                        bounds.top() + px(padding_top) + offset
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        // Each item's baseline is snapped to a device pixel, so painted baselines may
+        // differ by less than one.
+        for baselines in &baselines[0] {
+            for baseline in baselines {
+                assert!(
+                    (*baseline - baselines[0]).abs() < px(1.),
+                    "baselines: {baselines:?}"
+                );
+            }
+        }
     }
 
     #[test]

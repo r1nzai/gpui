@@ -1,5 +1,5 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
-use crate::{BackgroundExecutor, Task};
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
+use crate::{BackgroundExecutor, Timer};
 use std::{
     future::Future,
     pin::Pin,
@@ -87,7 +87,7 @@ pub struct WithTimeout<T> {
     #[pin]
     future: T,
     #[pin]
-    timer: Task<()>,
+    timer: Timer,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -137,12 +137,14 @@ pub(crate) fn round_half_toward_zero_f64(value: f64) -> f64 {
     (value.abs() - 0.5).ceil().copysign(value)
 }
 
-#[inline]
 /// Where an edge at `value` device pixels lands on the grid: a half goes up, as Chrome puts
 /// boxes and baselines.
+#[inline]
 pub(crate) fn snap_position(value: f32) -> f32 {
     (value + 0.5).floor()
 }
+
+#[inline]
 pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
     round_half_toward_zero(logical * scale_factor)
 }
@@ -174,7 +176,8 @@ pub(crate) fn ceil_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::TestAppContext;
+    use crate::TestBackgroundExecutorExt as _;
+    use crate::{Task, TestAppContext};
 
     use super::*;
 

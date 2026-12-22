@@ -18,7 +18,7 @@ pub struct LocalTime {
 impl LocalTime {
     /// What the clock says now.
     pub fn now() -> Self {
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         Self {
             year: now.year().into(),
             month: now.month() as u32,

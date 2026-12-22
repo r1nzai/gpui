@@ -1,4 +1,4 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 cbuffer GlobalParams: register(b0) {
     float2 global_viewport_size;
     float text_contrast;
@@ -1281,7 +1281,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
 
 struct Underline {
     uint order;
-    uint pad;
+    float wave_thickness;
     Bounds bounds;
     Bounds content_mask;
     Hsla color;
@@ -1325,8 +1325,8 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     float2 origin = underline.bounds.origin;
 
     float2 st = ((input.position.xy - origin) / underline.bounds.size.y) - float2(0., 0.5);
-    float frequency = (M_PI_F * WAVE_FREQUENCY * underline.thickness) / underline.bounds.size.y;
-    float amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
+    float frequency = (M_PI_F * WAVE_FREQUENCY * underline.wave_thickness) / underline.bounds.size.y;
+    float amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
 
     float sine = sin(st.x * frequency) * amplitude;
     float dSine = cos(st.x * frequency) * amplitude * frequency;
@@ -1362,9 +1362,20 @@ struct MonochromeSpriteFragmentInput {
     nointerpolation float4 color: COLOR;
     nointerpolation uint is_glyph: TEXCOORD0;
     float4 clip_distance: SV_ClipDistance;
+    nointerpolation float4 tile_texel_centers: TEXCOORD2;
 };
 
 StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
+
+// The texture coordinates of the centers of a tile's first and last texels. Sampling between
+// them never reaches past the tile, so filtering doesn't blend in what's next to it in the atlas.
+float4 tile_texel_centers(AtlasTile tile) {
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 first = float2(tile.bounds.origin) + 0.5;
+    float2 last = float2(tile.bounds.origin) + float2(tile.bounds.size) - 0.5;
+    return float4(first, last) / atlas_size.xyxy;
+}
 
 MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
@@ -1382,6 +1393,7 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     output.tile_position = tile_position;
     output.color = color;
     output.clip_distance = clip_distance;
+    output.tile_texel_centers = tile_texel_centers(sprite.tile);
     return output;
 }
 
@@ -1434,7 +1446,10 @@ float correct_coverage(float coverage, float src) {
 }
 
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
-    float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
+    // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
+    float2 tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    float sample = t_sprite.Sample(s_sprite, tile_position).r;
     float alpha = input.is_glyph
         ? correct_coverage(sample, canonical_channel(text_luminance(input.color.rgb)))
         : sample;
@@ -1446,7 +1461,10 @@ MonochromeSpriteFragmentInput subpixel_sprite_vertex(uint vertex_id: SV_VertexID
 }
 
 SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentInput input) {
-    float3 sample = t_sprite.Sample(s_sprite, input.tile_position).rgb;
+    // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
+    float2 tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    float3 sample = t_sprite.Sample(s_sprite, tile_position).rgb;
     if (is_bgr) {
         sample = sample.bgr;
     }
@@ -1483,6 +1501,7 @@ struct PolychromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float opacity: TEXCOORD1;
+    nointerpolation float4 tile_texel_centers: TEXCOORD2;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1501,30 +1520,29 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
+    output.tile_texel_centers = tile_texel_centers(sprite.tile);
     return output;
 }
 
 // The image's color at a pixel: averaged over the texels under it where the image is drawn
-// smaller than it is.
-float4 sample_image(float2 tile_position, uint sprite_id) {
+// smaller than it is, never past its outermost texel centers.
+float4 sample_image(float2 tile_position, float4 texel_centers) {
     float2 atlas_size;
     t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
     float2 footprint = abs(ddx(tile_position)) + abs(ddy(tile_position));
     float2 texels = footprint * atlas_size;
     if (all(texels <= 1.01)) {
-        return t_sprite.SampleLevel(s_sprite, tile_position, 0.0);
+        return t_sprite.SampleLevel(
+            s_sprite, clamp(tile_position, texel_centers.xy, texel_centers.zw), 0.0);
     }
 
-    AtlasTile tile = poly_sprites[sprite_id & ~SIMPLE_PRIMITIVE_FLAG].tile;
-    float2 low = (float2(tile.bounds.origin) + 0.5) / atlas_size;
-    float2 high = (float2(tile.bounds.origin + tile.bounds.size) - 0.5) / atlas_size;
     // Each tap blends two texels.
     int2 taps = int2(texels <= 1.01 ? 1.0 : clamp(ceil(texels * 0.5), 2.0, 8.0));
     float4 sum = 0.0;
     for (int y = 0; y < taps.y; y++) {
         for (int x = 0; x < taps.x; x++) {
             float2 at = tile_position + footprint * ((float2(x, y) + 0.5) / float2(taps) - 0.5);
-            float4 tap = t_sprite.SampleLevel(s_sprite, clamp(at, low, high), 0.0);
+            float4 tap = t_sprite.SampleLevel(s_sprite, clamp(at, texel_centers.xy, texel_centers.zw), 0.0);
             sum += float4(tap.rgb * tap.a, tap.a);
         }
     }
@@ -1532,7 +1550,7 @@ float4 sample_image(float2 tile_position, uint sprite_id) {
 }
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    float4 color = sample_image(input.tile_position, input.sprite_id);
+    float4 color = sample_image(input.tile_position, input.tile_texel_centers);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return float4(color.rgb, color.a * input.opacity);
     }

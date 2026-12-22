@@ -1,4 +1,4 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 //! A developer overlay that paints frame-time statistics directly into the
 //! scene, bypassing layout, text, and view invalidation entirely (to avoid
 //! infinitely triggering new frames).

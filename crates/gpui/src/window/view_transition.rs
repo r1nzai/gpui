@@ -1,15 +1,12 @@
 //! Changing what a window shows under a still picture of how it was, as the web's view
 //! transitions do, with the new spreading over the old like water.
 
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{rc::Rc, time::Duration};
 
 use super::{HitTest, Window};
 use crate::{
-    App, Bounds, ContentMask, Corners, LayerWater, PaintLayer, Pixels, Point, Primitive, Rgba,
-    ScaledPixels, Scene, Size, TransformationMatrix, point, px,
+    App, Bounds, ContentMask, Corners, Instant, LayerWater, PaintLayer, Pixels, Point, Primitive,
+    Rgba, ScaledPixels, Scene, Size, TransformationMatrix, point, px,
 };
 
 /// One moment of a view transition: a drop fallen into water at `from`, the ring's edge between
@@ -199,8 +196,6 @@ impl Window {
             viewport,
             scale_factor,
         });
-        // Nothing can be reused from a frame whose scene is gone.
-        self.refreshing = true;
         true
     }
 
@@ -232,12 +227,12 @@ impl Window {
         .scale(scale_factor)
         .map(|x| ScaledPixels(x.0.round()));
         let mask = ContentMask { bounds };
-        self.next_frame
+        self.rendered_frame
             .scene
             .insert_primitive(Primitive::Layer(PaintLayer {
                 order: 0,
                 bounds,
-                layer_mask: mask.clone(),
+                layer_mask: mask,
                 content_mask: mask,
                 opacity: 1.,
                 transformation: TransformationMatrix::unit(),

@@ -1,4 +1,4 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 //! `Editor` — the workhorse entity. It owns the cursor, blink, focus, keyboard
 //! handling, and the specialized text-shaping renderer. The *text itself* lives
 //! in a shared `Entity<String>` it's handed at construction, so the value is
@@ -20,11 +20,11 @@ use unicode_segmentation::*;
 
 use crate::{Backspace, Delete, End, Home, Left, Right};
 
-pub struct Editor {
-    pub value: Entity<String>,
-    pub focus_handle: FocusHandle,
-    pub cursor: usize,
-    pub cursor_visible: bool,
+pub(super) struct Editor {
+    pub(super) value: Entity<String>,
+    pub(super) focus_handle: FocusHandle,
+    pub(super) cursor: usize,
+    cursor_visible: bool,
     _blink_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -32,13 +32,17 @@ pub struct Editor {
 impl Editor {
     /// An editor that owns its own string internally, seeded with `text`.
     /// Nothing to allocate or wire up at the call site.
-    pub fn new(text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        text: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let value = cx.new(|_| text.into());
         Self::over(value, window, cx)
     }
 
     /// An editor over a string *you* own, so the value is shared in and out.
-    pub fn over(value: Entity<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn over(value: Entity<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
 
         let focus_sub = cx.on_focus(&focus_handle, window, |this, _window, cx| {
@@ -74,7 +78,7 @@ impl Editor {
     }
 
     /// The current text. Read this from anywhere to get the value out.
-    pub fn text(&self, cx: &App) -> String {
+    pub(super) fn text(&self, cx: &App) -> String {
         self.value.read(cx).clone()
     }
 
@@ -111,7 +115,7 @@ impl Editor {
         self._blink_task = Self::spawn_blink_task(cx);
     }
 
-    pub fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+    fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         let content = self.text(cx);
         if self.cursor > 0 {
             self.cursor = previous_boundary(&content, self.cursor);
@@ -120,7 +124,7 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
         let content = self.text(cx);
         if self.cursor < content.len() {
             self.cursor = next_boundary(&content, self.cursor);
@@ -129,19 +133,19 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
+    fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
         self.cursor = 0;
         self.reset_blink(cx);
         cx.notify();
     }
 
-    pub fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+    fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
         self.cursor = self.text(cx).len();
         self.reset_blink(cx);
         cx.notify();
     }
 
-    pub fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         let content = self.text(cx);
         if self.cursor > 0 {
             let prev = previous_boundary(&content, self.cursor);
@@ -156,7 +160,7 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         let content = self.text(cx);
         if self.cursor < content.len() {
             let next = next_boundary(&content, self.cursor);
@@ -170,7 +174,7 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn insert_newline(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn insert_newline(&mut self, cx: &mut Context<Self>) {
         let cursor = self.cursor;
         self.value.update(cx, |s, cx| {
             s.insert(cursor, '\n');
@@ -512,7 +516,9 @@ fn cursor_line_and_offset(content: &str, cursor: usize) -> (usize, usize) {
     (line_index, cursor - line_start)
 }
 
-pub fn standard_actions<E: InteractiveElement>(editor: Entity<Editor>) -> impl FnOnce(E) -> E {
+pub(super) fn standard_actions<E: InteractiveElement>(
+    editor: Entity<Editor>,
+) -> impl FnOnce(E) -> E {
     move |element| {
         element
             .on_action({

@@ -1,6 +1,6 @@
 # What this fork changes
 
-This is [Zed's GPUI](https://github.com/zed-industries/gpui) 0.3.0 with changes by [r1nzai](https://github.com/r1nzai), made for [Zen](https://github.com/r1nzai/Zen). Every changed source file says so at its top; `git diff v0.3.0` shows each change. It is licensed under Apache-2.0, as GPUI is.
+This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1nzai](https://github.com/r1nzai), made for [Zen](https://github.com/r1nzai/Zen). It follows Zed's `main`: the last commit merged is [`3a887c8b`](https://github.com/zed-industries/gpui/commit/3a887c8b1ecff68d0783a5383626f877ffda44fb), of 22 December 2026, and `git diff 3a887c8b` shows each change. Every changed source file says so at its top. It is licensed under Apache-2.0, as GPUI is.
 
 ## Painting
 
@@ -28,7 +28,10 @@ This is [Zed's GPUI](https://github.com/zed-industries/gpui) 0.3.0 with changes 
 
 - `zoomed()` and `Window::with_zoom`: a subtree laid out in its own units and drawn at another size, with its pointer events and text input to match.
 - Touch on Windows, including dragging and swipes that share a direction with scrolling.
-- Tab moves focus by default; roving focus groups for arrow keys.
+- Roving focus groups for arrow keys.
+- What the keyboard focuses is scrolled into view, as in a browser.
+- Buttons and fields inside a `WindowControlArea::Drag` get their own clicks.
+- Moving a window doesn't redraw it.
 - State kept for hidden elements, `on_unhandled_key`, and `LocalTime`.
 
 ## Where it works

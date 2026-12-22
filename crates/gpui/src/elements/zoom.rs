@@ -129,7 +129,7 @@ mod tests {
     #[crate::test]
     fn what_is_zoomed_is_pressed_where_it_shows(cx: &mut TestAppContext) {
         let heard = Heard::default();
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let heard = heard.clone();
             |_, _| Twice(heard)
         });

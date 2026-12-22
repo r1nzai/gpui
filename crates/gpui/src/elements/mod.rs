@@ -1,4 +1,4 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 mod anchored;
 mod animation;
 mod canvas;
@@ -7,11 +7,13 @@ mod deferred;
 mod div;
 mod image_cache;
 mod img;
+mod interactivity;
 mod list;
 mod surface;
 mod svg;
 mod text;
 mod uniform_list;
+mod zoom;
 
 pub use anchored::*;
 pub use animation::*;
@@ -21,10 +23,11 @@ pub use deferred::*;
 pub use div::*;
 pub use image_cache::*;
 pub use img::*;
+pub(crate) use interactivity::GroupHitboxes;
+pub use interactivity::*;
 pub use list::*;
 pub use surface::*;
 pub use svg::*;
 pub use text::*;
 pub use uniform_list::*;
-mod zoom;
 pub use zoom::*;

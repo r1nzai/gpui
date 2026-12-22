@@ -1,4 +1,4 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 @group(1) @binding(0) var t_instances: texture_2d<u32>;
 
 // Each texel of `t_instances` packs four 32-bit words of instance data. Most
@@ -274,7 +274,7 @@ fn load_underline(instance_id: u32) -> Underline {
     var cursor = instance_cursor(instance_id * 16u);
     return Underline(
         read_word(&cursor),
-        read_word(&cursor),
+        read_f32(&cursor),
         read_bounds(&cursor),
         read_bounds(&cursor),
         read_hsla(&cursor),

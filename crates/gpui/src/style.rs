@@ -1,4 +1,4 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 use std::{
     hash::{Hash, Hasher},
     iter, mem,
@@ -6,26 +6,16 @@ use std::{
 };
 
 use crate::{
-    AbsoluteLength, App, BackdropStyle, Background, BackgroundClip, BackgroundTag, BorderStyle,
-    Bounds, ContentMask, Corners, CornersRefinement, CursorStyle, DefiniteLength, DevicePixels,
-    Edges, EdgesRefinement, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation,
-    Hsla, LayerEffects, Length, LetterSpacing, Pixels, Point, PointRefinement, Rgba, SharedString,
-    Size, SizeRefinement, Styled, TextRun, Window, black, phi, point, px, quad, rems, size,
-    transparent_black,
+    AbsoluteLength, Background, BackgroundClip, BorderStyle, Bounds, ContentMask, Corners,
+    CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, LetterSpacing,
+    Pixels, Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, black, phi, point, px, rems, size, transparent_black,
 };
-use gpui_util::collections::FxHashSet;
+use gpui_util::{canonical_float_bits, collections::FxHashSet};
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-
-/// Use this struct for interfacing with the 'debug_below' styling from your own elements.
-/// If a parent element has this style set on it, then this struct will be set as a global in
-/// GPUI.
-#[cfg(debug_assertions)]
-pub struct DebugBelow;
-
-#[cfg(debug_assertions)]
-impl crate::Global for DebugBelow {}
 
 /// How to fit the image into the bounds of the element.
 pub enum ObjectFit {
@@ -335,12 +325,6 @@ pub struct Style {
     pub debug_below: bool,
 }
 
-impl Styled for StyleRefinement {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self
-    }
-}
-
 impl StyleRefinement {
     /// The grid location of this element
     pub fn grid_location_mut(&mut self) -> &mut GridLocation {
@@ -432,20 +416,6 @@ pub enum TextOverflow {
     TruncateMiddle(SharedString),
 }
 
-/// How to align text within the element
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum TextAlign {
-    /// Align the text to the left of the element
-    #[default]
-    Left,
-
-    /// Center the text within the element
-    Center,
-
-    /// Align the text to the right of the element
-    Right,
-}
-
 /// The properties that can be used to style text in GPUI
 #[derive(Refineable, Clone, Debug, PartialEq)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -465,7 +435,7 @@ pub struct TextStyle {
     /// The font size to use, in pixels or rems.
     pub font_size: AbsoluteLength,
 
-    /// The line height to use, in pixels or fractions
+    /// Line height in pixels, rems, or a multiplier of each element's font size.
     pub line_height: DefiniteLength,
 
     /// The font weight, e.g. bold
@@ -638,7 +608,7 @@ impl TextStyle {
 
 /// A highlight style to apply, similar to a `TextStyle` except
 /// for a single font, uniformly sized and spaced text.
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct HighlightStyle {
     /// The color of the text
     pub color: Option<Hsla>,
@@ -662,19 +632,40 @@ pub struct HighlightStyle {
     pub fade_out: Option<f32>,
 }
 
+impl HighlightStyle {
+    fn key(&self) -> impl Eq + Hash {
+        let Self {
+            color,
+            font_weight,
+            font_style,
+            background_color,
+            underline,
+            strikethrough,
+            fade_out,
+        } = self;
+        (
+            color,
+            font_weight,
+            font_style,
+            background_color,
+            underline,
+            strikethrough,
+            fade_out.map(canonical_float_bits),
+        )
+    }
+}
+
+impl PartialEq for HighlightStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
 impl Eq for HighlightStyle {}
 
 impl Hash for HighlightStyle {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.color.hash(state);
-        self.font_weight.hash(state);
-        self.font_style.hash(state);
-        self.background_color.hash(state);
-        self.underline.hash(state);
-        self.strikethrough.hash(state);
-        state.write_u32(u32::from_be_bytes(
-            self.fade_out.map(|f| f.to_be_bytes()).unwrap_or_default(),
-        ));
+        self.key().hash(state);
     }
 }
 
@@ -831,224 +822,6 @@ impl Style {
             }
         }
     }
-
-    /// Paints the background of an element styled with this style.
-    pub fn paint(
-        &self,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-        continuation: impl FnOnce(&mut Window, &mut App),
-    ) {
-        // As in browsers, group effects that change nothing draw no layer.
-        let Some(layer) = self
-            .layer
-            .as_ref()
-            .filter(|layer| **layer != LayerStyle::default())
-        else {
-            self.paint_box(bounds, false, window, cx, continuation);
-            return;
-        };
-        let origin = bounds.origin
-            + point(
-                bounds.size.width * layer.origin.x,
-                bounds.size.height * layer.origin.y,
-            );
-        let effects = LayerEffects {
-            tilt: None,
-            opacity: layer.opacity,
-            scale: size(layer.scale.x, layer.scale.y),
-            origin,
-            translate: layer.translate,
-            mask_gradient: layer.mask.map(|mask| (mask, bounds)),
-            shadow: None,
-            backdrop: self.backdrop(bounds, window),
-        };
-        window.paint_effects(effects, |window| {
-            self.paint_box(bounds, true, window, cx, continuation)
-        });
-    }
-
-    /// What `backdrop_blur` blurs behind an element with these bounds.
-    fn backdrop(&self, bounds: Bounds<Pixels>, window: &Window) -> Option<BackdropStyle> {
-        Some(BackdropStyle {
-            bounds,
-            corner_radii: self
-                .corner_radii
-                .to_pixels(window.rem_size())
-                .clamp_radii_for_quad_size(bounds.size),
-            blur: self.backdrop_blur?,
-            saturation: self.backdrop_saturation.unwrap_or(1.),
-        })
-    }
-
-    fn paint_box(
-        &self,
-        bounds: Bounds<Pixels>,
-        backdrop_painted: bool,
-        window: &mut Window,
-        cx: &mut App,
-        continuation: impl FnOnce(&mut Window, &mut App),
-    ) {
-        #[cfg(debug_assertions)]
-        if self.debug_below {
-            cx.set_global(DebugBelow)
-        }
-
-        #[cfg(debug_assertions)]
-        if self.debug || cx.has_global::<DebugBelow>() {
-            window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
-        }
-
-        let rem_size = window.rem_size();
-        let corner_radii = self
-            .corner_radii
-            .to_pixels(rem_size)
-            .clamp_radii_for_quad_size(bounds.size);
-
-        let border_widths = self.border_widths.to_pixels(rem_size);
-
-        window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
-
-        if !backdrop_painted && let Some(backdrop) = self.backdrop(bounds, window) {
-            window.paint_backdrop(
-                backdrop.bounds,
-                backdrop.corner_radii,
-                backdrop.blur,
-                backdrop.saturation,
-            );
-        }
-
-        let background_color = self.background.as_ref().and_then(Fill::color);
-        if background_color.is_some_and(|color| !color.is_transparent()) {
-            let mut border_color = match background_color {
-                Some(color) => match color.tag {
-                    BackgroundTag::Solid
-                    | BackgroundTag::PatternSlash
-                    | BackgroundTag::Checkerboard
-                    | BackgroundTag::DotGrid => color.solid,
-
-                    BackgroundTag::LinearGradient | BackgroundTag::RadialGradient => color
-                        .colors
-                        .first()
-                        .map(|stop| stop.color)
-                        .unwrap_or_default(),
-                },
-                None => Hsla::default(),
-            };
-            border_color.a = 0.;
-            // Invisible borders place a gradient or pattern on the padding box, as in CSS.
-            let background_borders = match background_color {
-                Some(color) if color.tag != BackgroundTag::Solid => border_widths,
-                _ => Edges::default(),
-            };
-            match self.background_clip {
-                BackgroundClip::BorderBox => window.paint_quad(quad(
-                    bounds,
-                    corner_radii,
-                    background_color.unwrap_or_default(),
-                    background_borders,
-                    border_color,
-                    self.border_style,
-                )),
-                // The border is painted with it, under it.
-                BackgroundClip::BorderArea => window.paint_quad(
-                    quad(
-                        bounds,
-                        corner_radii,
-                        background_color.unwrap_or_default(),
-                        border_widths,
-                        self.border_color.unwrap_or(border_color),
-                        self.border_style,
-                    )
-                    .background_clip(BackgroundClip::BorderArea),
-                ),
-                // Painted with the children, below.
-                BackgroundClip::Text => {}
-            }
-        }
-        let background_in_border = self.background_clip == BackgroundClip::BorderArea
-            && background_color.is_some_and(|color| !color.is_transparent());
-
-        // As in CSS, inset shadows fall inside the border, on the padding box.
-        let padding_box = Bounds::from_corners(
-            bounds.origin + point(border_widths.left, border_widths.top),
-            bounds.bottom_right() - point(border_widths.right, border_widths.bottom),
-        );
-        let inner_radius =
-            |radius: Pixels, a: Pixels, b: Pixels| (radius - a.max(b)).max(Pixels::ZERO);
-        let padding_radii = Corners {
-            top_left: inner_radius(corner_radii.top_left, border_widths.top, border_widths.left),
-            top_right: inner_radius(
-                corner_radii.top_right,
-                border_widths.top,
-                border_widths.right,
-            ),
-            bottom_right: inner_radius(
-                corner_radii.bottom_right,
-                border_widths.bottom,
-                border_widths.right,
-            ),
-            bottom_left: inner_radius(
-                corner_radii.bottom_left,
-                border_widths.bottom,
-                border_widths.left,
-            ),
-        };
-        window.paint_inset_shadows(padding_box, padding_radii, &self.box_shadow);
-
-        // As in CSS, the border goes over the background and inset shadows, under the content.
-        if self.is_border_visible() && !background_in_border {
-            let mut background = self.border_color.unwrap_or_default();
-            background.a = 0.;
-            window.paint_quad(quad(
-                bounds,
-                corner_radii,
-                background,
-                border_widths,
-                self.border_color.unwrap_or_default(),
-                self.border_style,
-            ));
-        }
-
-        match background_color {
-            Some(background)
-                if self.background_clip == BackgroundClip::Text && !background.is_transparent() =>
-            {
-                // The children are the mask: only their alpha shows, of the background.
-                window.paint_masked_effects(
-                    LayerEffects::default(),
-                    |window| {
-                        window.paint_quad(quad(
-                            bounds,
-                            corner_radii,
-                            background,
-                            border_widths,
-                            transparent_black(),
-                            self.border_style,
-                        ))
-                    },
-                    |window| window.paint_text_clip(|window| continuation(window, cx)),
-                );
-            }
-            // A browser draws text on blurred glass in a layer of its own.
-            _ if self.backdrop_blur.is_some() => {
-                window.with_grayscale_text(|window| continuation(window, cx))
-            }
-            _ => continuation(window, cx),
-        }
-
-        #[cfg(debug_assertions)]
-        if self.debug_below {
-            cx.remove_global::<DebugBelow>();
-        }
-    }
-
-    fn is_border_visible(&self) -> bool {
-        self.border_color
-            .is_some_and(|color| !color.is_transparent())
-            && self.border_widths.any(|length| !length.is_zero())
-    }
 }
 
 impl Default for Style {
@@ -1106,37 +879,6 @@ impl Default for Style {
             debug_below: false,
         }
     }
-}
-
-/// The properties that can be applied to an underline.
-#[derive(
-    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
-)]
-pub struct UnderlineStyle {
-    /// The thickness of the underline.
-    pub thickness: Pixels,
-
-    /// The color of the underline.
-    pub color: Option<Hsla>,
-
-    /// Whether the underline should be wavy, like in a spell checker.
-    pub wavy: bool,
-
-    /// How far below the baseline it sits, as CSS's `text-underline-offset`; without one, where
-    /// the line's descent puts it.
-    pub offset: Option<Pixels>,
-}
-
-/// The properties that can be applied to a strikethrough.
-#[derive(
-    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
-)]
-pub struct StrikethroughStyle {
-    /// The thickness of the strikethrough.
-    pub thickness: Pixels,
-
-    /// The color of the strikethrough.
-    pub color: Option<Hsla>,
 }
 
 /// The kinds of fill that can be applied to a shape.
@@ -1621,7 +1363,7 @@ impl From<Position> for taffy::style::Position {
 
 #[cfg(test)]
 mod tests {
-    use crate::{blue, green, px, red, yellow};
+    use crate::{Styled, blue, green, px, red, yellow};
 
     use super::*;
 

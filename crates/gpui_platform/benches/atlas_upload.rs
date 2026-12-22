@@ -1,5 +1,5 @@
-// Modified from Zed's GPUI 0.3.0 by r1nzai: see CHANGES.md.
-use std::{borrow::Cow, hint::black_box, sync::Arc, time::Duration};
+// Modified from Zed's GPUI by r1nzai: see CHANGES.md.
+use std::{borrow::Cow, hint::black_box, rc::Rc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use bench_metrics::MetricReport;
@@ -18,7 +18,7 @@ struct Entry {
 
 struct Fixture {
     renderer: Box<dyn PlatformHeadlessRenderer>,
-    atlas: Arc<dyn PlatformAtlas>,
+    atlas: Rc<dyn PlatformAtlas>,
     dimensions: Size<DevicePixels>,
     seed: Entry,
     entries: Vec<Entry>,
@@ -134,20 +134,17 @@ impl Fixture {
             let image = self
                 .renderer
                 .render_scene_to_image(&scene, self.dimensions)?;
-            let expected = match tile.texture_id.kind {
-                AtlasTextureKind::Monochrome => entry
-                    .bytes
-                    .iter()
-                    .flat_map(|&alpha| [alpha, alpha, alpha, 255])
-                    .collect::<Vec<_>>(),
-                AtlasTextureKind::Polychrome => entry
-                    .bytes
-                    .chunks_exact(4)
-                    .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255])
-                    .collect(),
+            match tile.texture_id.kind {
+                AtlasTextureKind::Monochrome => assert!(
+                    image
+                        .pixels()
+                        .iter()
+                        .copied()
+                        .eq(entry.bytes.iter().map(|&alpha| [alpha, alpha, alpha, 255]))
+                ),
+                AtlasTextureKind::Polychrome => assert_eq!(image.as_bytes(), entry.bytes),
                 AtlasTextureKind::Subpixel => unreachable!(),
-            };
-            assert_eq!(image.as_raw(), &expected);
+            }
         }
         let mut batch = self.prepare(false)?;
         batch.run()?;
