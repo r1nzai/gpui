@@ -1,4 +1,8 @@
-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::atomic::Ordering,
+};
 
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -10,7 +14,7 @@ use windows::{
         UI::{
             Controls::*,
             HiDpi::*,
-            Input::{Ime::*, KeyboardAndMouse::*},
+            Input::{Ime::*, KeyboardAndMouse::*, Pointer::GetPointerType},
             WindowsAndMessaging::*,
         },
     },
@@ -32,6 +36,33 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+
+/// The fingers on a window, by Windows' ids for them, which it uses again.
+#[derive(Default)]
+pub(crate) struct Touches {
+    next: Cell<u64>,
+    active: RefCell<Vec<(u32, TouchId)>>,
+}
+
+impl Touches {
+    fn start(&self, pointer: u32) -> TouchId {
+        self.end(pointer);
+        let id = TouchId(self.next.replace(self.next.get() + 1));
+        self.active.borrow_mut().push((pointer, id));
+        id
+    }
+
+    fn active(&self, pointer: u32) -> Option<TouchId> {
+        let active = self.active.borrow();
+        active.iter().find(|touch| touch.0 == pointer).map(|t| t.1)
+    }
+
+    fn end(&self, pointer: u32) -> Option<TouchId> {
+        let mut active = self.active.borrow_mut();
+        let at = active.iter().position(|touch| touch.0 == pointer)?;
+        Some(active.swap_remove(at).1)
+    }
+}
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -110,6 +141,12 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
+            WM_POINTERDOWN => self.handle_touch_msg(handle, wparam, lparam, TouchPhase::Started),
+            WM_POINTERUPDATE => self.handle_touch_msg(handle, wparam, lparam, TouchPhase::Moved),
+            WM_POINTERUP => self.handle_touch_msg(handle, wparam, lparam, TouchPhase::Ended),
+            WM_POINTERCAPTURECHANGED => {
+                self.handle_touch_msg(handle, wparam, lparam, TouchPhase::Cancelled)
+            }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -394,6 +431,42 @@ impl WindowsWindowInner {
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
         if handled { Some(0) } else { Some(1) }
+    }
+
+    /// A finger's message. Handled, Windows makes no mouse or scroll messages of it.
+    fn handle_touch_msg(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        phase: TouchPhase,
+    ) -> Option<isize> {
+        let pointer = wparam.loword() as u32;
+        let id = match phase {
+            TouchPhase::Started => {
+                let mut kind = POINTER_INPUT_TYPE::default();
+                unsafe { GetPointerType(pointer, &mut kind) }.log_err()?;
+                (kind == PT_TOUCH).then(|| self.state.touches.start(pointer))
+            }
+            TouchPhase::Moved => self.state.touches.active(pointer),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.state.touches.end(pointer),
+        }?;
+        let mut at = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        unsafe { ScreenToClient(handle, &mut at) }.ok().log_err()?;
+        let position = logical_point(at.x as f32, at.y as f32, self.state.scale_factor.get());
+        let mut func = self.state.callbacks.input.take()?;
+        func(PlatformInput::Touch(TouchEvent {
+            id,
+            phase,
+            position,
+            predicted_position: None,
+            force: None,
+        }));
+        self.state.callbacks.input.set(Some(func));
+        Some(0)
     }
 
     fn handle_mouse_leave_msg(&self) -> Option<isize> {

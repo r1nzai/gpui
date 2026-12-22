@@ -16,15 +16,15 @@
 //! constructed by combining these two systems into an all-in-one element.
 
 use crate::{
-    Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
-    DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
+    Action, Along, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Axis, BackGestureEvent, Bounds,
+    ClickEvent, DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
     ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
     HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
     Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    TooltipId, TouchDragEvent, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
 use gpui_scheduler::Instant;
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -1104,6 +1104,13 @@ pub trait InteractiveElement: Sized {
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     fn on_pinch(mut self, listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static) -> Self {
         self.interactivity().on_pinch(listener);
+        self
+    }
+
+    /// A touch that lands here presses, drags and releases as a mouse does, instead of scrolling:
+    /// see [`Window::drag_by_touch`].
+    fn drag_by_touch(mut self) -> Self {
+        self.interactivity().drag_by_touch = true;
         self
     }
 
@@ -2316,6 +2323,8 @@ pub struct Interactivity {
     pub(crate) scroll_listeners: Vec<ScrollListener>,
     pub(crate) pinch_listeners: Vec<PinchListener>,
     pub(crate) back_gesture_listeners: Vec<BackGestureListener>,
+    pub(crate) drag_by_touch: bool,
+    pub(crate) scroll_max: Point<Pixels>,
     pub(crate) key_down_listeners: Vec<KeyDownListener>,
     pub(crate) key_up_listeners: Vec<KeyUpListener>,
     pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
@@ -2586,6 +2595,7 @@ impl Interactivity {
             || !self.scroll_listeners.is_empty()
             || self.has_pinch_listeners()
             || !self.back_gesture_listeners.is_empty()
+            || self.drag_by_touch
             || self.drag_listener.is_some()
             || !self.drop_listeners.is_empty()
             || !self.drag_over_styles.is_empty()
@@ -2594,7 +2604,7 @@ impl Interactivity {
     }
 
     fn clamp_scroll_position(
-        &self,
+        &mut self,
         bounds: Bounds<Pixels>,
         style: &Style,
         window: &mut Window,
@@ -2646,6 +2656,7 @@ impl Interactivity {
                 .max(&Default::default());
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
+            self.scroll_max = scroll_max;
             let mut scroll_offset = scroll_offset.borrow_mut();
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
@@ -3010,6 +3021,10 @@ impl Interactivity {
             window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
                 listener(event, phase, &hitbox, window, cx);
             })
+        }
+
+        if self.drag_by_touch {
+            window.drag_by_touch(hitbox);
         }
 
         for listener in self.back_gesture_listeners.drain(..) {
@@ -3516,6 +3531,34 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            // A touch moving a way this can still scroll scrolls it: nothing in or around it
+            // gets to take the touch instead.
+            let (offset, limit, over) = (scroll_offset.clone(), self.scroll_max, hitbox.clone());
+            window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                let moved = event.position - event.start_position;
+                if phase != DispatchPhase::Capture
+                    || event.phase != TouchPhase::Started
+                    || moved == Point::default()
+                    || !over.should_handle_scroll(window)
+                {
+                    return;
+                }
+                let axis = if moved.x.abs() > moved.y.abs() {
+                    Axis::Horizontal
+                } else {
+                    Axis::Vertical
+                };
+                let (at, limit) = (offset.borrow().along(axis), limit.along(axis));
+                let scrolls = overflow.along(axis) == Overflow::Scroll;
+                let room = if moved.along(axis) > Pixels::ZERO {
+                    at < Pixels::ZERO
+                } else {
+                    -at < limit - px(1.0)
+                };
+                if scrolls && room {
+                    cx.stop_propagation();
+                }
+            });
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();

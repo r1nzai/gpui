@@ -378,6 +378,10 @@ impl GestureKinds {
 
 /// A direct touch drag claimed by an element before touch input becomes a tap,
 /// long press, or scrolling gesture.
+///
+/// It's offered twice, each time as [`TouchPhase::Started`], and is a listener's once it calls
+/// [`Window::prevent_default`](crate::Window::prevent_default): as the touch lands, and, if no one
+/// took it then, as it moves too far to be a tap, when `position` tells which way it's going.
 #[derive(Clone, Debug)]
 pub struct TouchDragEvent {
     /// The phase of the touch drag.
@@ -1005,6 +1009,28 @@ impl TouchGestureRecognizer {
             phase: TouchPhase::Started,
             start_position: touch.start_position,
             position: touch.last_position,
+        }))
+    }
+
+    /// Offers the touch once more, as `event` is about to turn it into a pan.
+    pub(crate) fn offer_moving_touch_drag(
+        &self,
+        event: &TouchEvent,
+    ) -> Option<RecognizedTouchGesture> {
+        let TouchGestureState::Pending { touch, .. } = &self.state else {
+            return None;
+        };
+        let moved = (event.position - touch.start_position).magnitude();
+        if event.phase != TouchPhase::Moved
+            || touch.id != event.id
+            || moved <= f64::from(self.tuning.touch_slop)
+        {
+            return None;
+        }
+        Some(RecognizedTouchGesture::TouchDrag(TouchDragEvent {
+            phase: TouchPhase::Started,
+            start_position: touch.start_position,
+            position: event.position,
         }))
     }
 

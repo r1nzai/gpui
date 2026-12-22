@@ -15,18 +15,18 @@ use crate::{
     GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero,
     KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayerShadow,
     LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
-    MouseEvent, MouseMoveEvent, MouseUpEvent, PaintLayer, PaintedPath, Path, PathHash, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Radians, Render,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintLayer, PaintedPath, Path,
+    PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Radians,
+    Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
     RovingStep, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
     Scene, Shadow, SharedString, Size, SpriteAnimation, SpriteAnimationId, SpriteMask,
     StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TouchDragEvent,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1606,6 +1606,7 @@ pub struct Window {
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
+    touch_drag_as_mouse: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
@@ -2819,6 +2820,7 @@ impl Window {
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
             touch_prediction_enabled: true,
+            touch_drag_as_mouse: false,
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
@@ -7105,6 +7107,9 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
+        if let Some(touch_drag) = self.touch_gestures.offer_moving_touch_drag(&event) {
+            self.dispatch_recognized_touch_gesture(touch_drag, cx);
+        }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
@@ -7154,14 +7159,23 @@ impl Window {
                 self.dispatch_mouse_event(&up, cx);
             }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
+                let started = touch_drag.phase == crate::TouchPhase::Started;
+                if started {
+                    self.touch_drag_as_mouse = false;
+                } else if self.touch_drag_as_mouse {
+                    self.dispatch_touch_drag_as_mouse(&touch_drag, cx);
+                    return;
+                }
                 self.mouse_position = touch_drag.start_position;
                 cx.propagate_event = true;
                 self.default_prevented = false;
-                let started = touch_drag.phase == crate::TouchPhase::Started;
                 self.dispatch_mouse_event(&touch_drag, cx);
                 if started {
                     self.touch_gestures
                         .resolve_touch_drag(self.default_prevented);
+                    if self.touch_drag_as_mouse {
+                        self.dispatch_touch_drag_as_mouse(&touch_drag, cx);
+                    }
                 }
             }
             RecognizedTouchGesture::LongPress(long_press) => {
@@ -7190,6 +7204,61 @@ impl Window {
                 }
             }
         }
+    }
+
+    fn dispatch_touch_drag_as_mouse(&mut self, touch_drag: &TouchDragEvent, cx: &mut App) {
+        self.mouse_position = touch_drag.position;
+        cx.propagate_event = true;
+        self.default_prevented = false;
+        let (button, position) = (MouseButton::Left, touch_drag.position);
+        let moved = |pressed_button| MouseMoveEvent {
+            position,
+            pressed_button,
+            modifiers: Modifiers::default(),
+        };
+        let up = MouseUpEvent {
+            button,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        match touch_drag.phase {
+            crate::TouchPhase::Started => {
+                let down = MouseDownEvent {
+                    button,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                self.dispatch_mouse_event(&down, cx);
+            }
+            crate::TouchPhase::Moved => self.dispatch_mouse_event(&moved(Some(button)), cx),
+            crate::TouchPhase::Ended => self.dispatch_mouse_event(&up, cx),
+            crate::TouchPhase::Cancelled => {
+                // Nothing is pressed any more: a drag is over before the button comes up.
+                self.dispatch_mouse_event(&moved(None), cx);
+                cx.propagate_event = true;
+                self.dispatch_mouse_event(&up, cx);
+            }
+        }
+    }
+
+    /// Has touches that land on `hitbox` press, drag and release there as a mouse does, instead of
+    /// scrolling: what `touch-action: none` does on the web. Call it while painting.
+    pub fn drag_by_touch(&mut self, hitbox: &Hitbox) {
+        let hitbox = hitbox.clone();
+        self.on_mouse_event(move |event: &TouchDragEvent, phase, window, _| {
+            if phase == DispatchPhase::Bubble
+                && event.phase == crate::TouchPhase::Started
+                && event.position == event.start_position
+                && !window.default_prevented()
+                && hitbox.is_hovered(window)
+            {
+                window.prevent_default();
+                window.touch_drag_as_mouse = true;
+            }
+        });
     }
 
     fn schedule_long_press_timer(&mut self, cx: &mut App) {
@@ -11379,6 +11448,100 @@ mod tests {
                 (TouchPhase::Ended, px(40.)),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn a_touch_is_offered_again_as_it_starts_to_move(cx: &mut TestAppContext) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let events = events.clone();
+            move |_, _| Swiped { events }
+        });
+        let touch = TouchId(1);
+
+        dispatch_touch(window, cx, touch, TouchPhase::Started, 10.);
+        dispatch_touch(window, cx, touch, TouchPhase::Moved, 12.);
+        dispatch_touch(window, cx, touch, TouchPhase::Moved, 40.);
+        dispatch_touch(window, cx, touch, TouchPhase::Ended, 45.);
+
+        assert_eq!(
+            events.borrow().as_slice(),
+            [
+                (TouchPhase::Started, px(10.)),
+                (TouchPhase::Started, px(40.)),
+                (TouchPhase::Moved, px(40.)),
+                (TouchPhase::Ended, px(45.)),
+            ]
+        );
+    }
+
+    /// Takes a touch once it has moved.
+    struct Swiped {
+        events: Rc<RefCell<Vec<(TouchPhase, Pixels)>>>,
+    }
+
+    impl Render for Swiped {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let events = self.events.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    window.on_mouse_event(move |event: &TouchDragEvent, phase, window, _| {
+                        if phase == DispatchPhase::Bubble {
+                            events.borrow_mut().push((event.phase, event.position.x));
+                            if event.position != event.start_position {
+                                window.prevent_default();
+                            }
+                        }
+                    });
+                },
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_touch_drags_as_a_mouse_where_asked(cx: &mut TestAppContext) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let events = events.clone();
+            move |_, _| DragsByTouch { events }
+        });
+        let touch = TouchId(1);
+        dispatch_touch(window, cx, touch, TouchPhase::Started, 10.);
+        dispatch_touch(window, cx, touch, TouchPhase::Moved, 90.);
+        dispatch_touch(window, cx, touch, TouchPhase::Ended, 95.);
+        assert_eq!(
+            events.borrow().as_slice(),
+            [("down", px(10.)), ("move", px(90.)), ("up", px(95.))]
+        );
+    }
+
+    struct DragsByTouch {
+        events: Rc<RefCell<Vec<(&'static str, Pixels)>>>,
+    }
+
+    impl Render for DragsByTouch {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (down, moved, up) = (
+                self.events.clone(),
+                self.events.clone(),
+                self.events.clone(),
+            );
+            div()
+                .size_full()
+                .on_mouse_move(move |event, _, _| {
+                    moved.borrow_mut().push(("move", event.position.x));
+                })
+                .on_mouse_up(MouseButton::Left, move |event, _, _| {
+                    up.borrow_mut().push(("up", event.position.x));
+                })
+                .child(div().w(px(50.)).h(px(50.)).drag_by_touch().on_mouse_down(
+                    MouseButton::Left,
+                    move |event, _, _| {
+                        down.borrow_mut().push(("down", event.position.x));
+                    },
+                ))
+        }
     }
 
     #[gpui::test]
