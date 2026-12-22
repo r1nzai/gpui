@@ -137,6 +137,11 @@ pub(crate) fn round_half_toward_zero_f64(value: f64) -> f64 {
 }
 
 #[inline]
+/// Where an edge at `value` device pixels lands on the grid: a half goes up, as Chrome puts
+/// boxes and baselines.
+pub(crate) fn snap_position(value: f32) -> f32 {
+    (value + 0.5).floor()
+}
 pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
     round_half_toward_zero(logical * scale_factor)
 }

@@ -1,9 +1,7 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
     Point, Size, Style, Window, size,
-    util::{
-        round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel, to_layout_unit,
-    },
+    util::{round_stroke_to_device_pixel, round_to_device_pixel, snap_position, to_layout_unit},
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
@@ -366,6 +364,12 @@ impl TaffyLayoutEngine {
         id
     }
 
+    /// A node's width as last computed, unsnapped.
+    pub fn computed_width(&self, id: LayoutId, scale_factor: f32) -> Pixels {
+        let layout = self.taffy.layout(id.0).expect(EXPECT_MESSAGE);
+        Pixels(layout.size.width / scale_factor)
+    }
+
     /// Treats any `auto` dimension of the given node's style as filling `size`.
     ///
     /// This is applied to window roots before layout so they behave like the
@@ -577,9 +581,9 @@ impl TaffyLayoutEngine {
     // by `scale_factor`, so that snapping targets physical pixels. Bounds
     // are divided by `scale_factor` before being returned to GPUI.
     //
-    // Midpoints are rounded toward zero. This is a stylistic choice: a
+    // Lengths' midpoints are rounded toward zero. This is a stylistic choice: a
     // 1-logical-pixel line at 150% scale should render as 1 dp rather than
-    // 2 dp.
+    // 2 dp. Positions' are rounded up, as Chrome does.
     //
     // Pixel snapping is done in two phases:
     //
@@ -671,8 +675,8 @@ impl TaffyLayoutEngine {
 
         let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
         let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
+            absolute_outer_origin.map(snap_position),
+            absolute_far.map(snap_position),
         );
 
         let bounds = (snapped_bounds / scale_factor).map(Pixels);

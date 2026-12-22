@@ -85,8 +85,8 @@ use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
-    atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
-    round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
+    atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel,
+    round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel, snap_position,
 };
 pub use painted::Painted;
 pub use prompts::*;
@@ -3991,7 +3991,7 @@ impl Window {
             thickness
         };
         Bounds {
-            origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
+            origin: origin.map(|c| ScaledPixels(snap_position(c.0 * scale_factor))),
             size: size(self.snap_stroke(width), height),
         }
     }
@@ -4070,10 +4070,10 @@ impl Window {
     #[inline]
     fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
         let scale_factor = self.scale_factor();
-        let left = round_to_device_pixel(bounds.left().0, scale_factor);
-        let top = round_to_device_pixel(bounds.top().0, scale_factor);
-        let right = round_to_device_pixel(bounds.right().0, scale_factor).max(left);
-        let bottom = round_to_device_pixel(bounds.bottom().0, scale_factor).max(top);
+        let left = snap_position(bounds.left().0 * scale_factor);
+        let top = snap_position(bounds.top().0 * scale_factor);
+        let right = snap_position(bounds.right().0 * scale_factor).max(left);
+        let bottom = snap_position(bounds.bottom().0 * scale_factor).max(top);
         Bounds::from_corners(
             point(ScaledPixels(left), ScaledPixels(top)),
             point(ScaledPixels(right), ScaledPixels(bottom)),
@@ -5871,7 +5871,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let height = style.thickness;
         let bounds = Bounds {
-            origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
+            origin: origin.map(|c| ScaledPixels(snap_position(c.0 * scale_factor))),
             size: size(self.snap_stroke(width), self.snap_stroke(height)),
         };
         let opacity = self.element_opacity();
@@ -5916,7 +5916,7 @@ impl Window {
             // Halves round up, as Skia places glyphs.
             (glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32 + 0.5).floor()
                 / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
+            snap_position(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
                 / SUBPIXEL_VARIANTS_Y as f32,
         );
         let subpixel_variant = Point::new(
@@ -6018,7 +6018,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
-        let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
+        let integer_origin = glyph_origin.map(|c| ScaledPixels(snap_position(c.0)));
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -6125,7 +6125,7 @@ impl Window {
                 .map(|value| ScaledPixels(value.0 as f32 / smoothing)),
         };
         let final_bounds = svg_bounds
-            .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
+            .map_origin(|value| ScaledPixels(snap_position(value.0)))
             .map_size(|size| size.ceil());
 
         let sprite = MonochromeSprite {
@@ -6498,6 +6498,21 @@ impl Window {
         let mut layout_engine = self.layout_engine.take().unwrap();
         layout_engine.compute_layout(layout_id, available_space, self, cx);
         self.layout_engine = Some(layout_engine);
+    }
+
+    /// How wide a requested node is when it's given as much room as it wants (`MaxContent`) or as
+    /// little as it can take (`MinContent`), for an element that shares its width out by what's in
+    /// its parts, as a table does among its columns. Ask before the node is given a parent.
+    pub fn intrinsic_width(
+        &mut self,
+        layout_id: LayoutId,
+        space: AvailableSpace,
+        cx: &mut App,
+    ) -> Pixels {
+        self.compute_layout(layout_id, size(space, AvailableSpace::MaxContent), cx);
+        let scale_factor = self.scale_factor();
+        let engine = self.layout_engine.as_ref().unwrap();
+        engine.computed_width(layout_id, scale_factor)
     }
 
     /// The bounds of the element being prepainted as laid out, before they snapped to device
@@ -11576,6 +11591,11 @@ mod tests {
                     scaled.abs() / divisor + i32::from(2 * (scaled.abs() % divisor) > divisor);
                 ScaledPixels((scaled.signum() * rounded) as f32)
             };
+            // A position's half goes up, a length's towards zero.
+            let place = |quarters: i32| {
+                let (scaled, divisor) = (quarters * numerator, 4 * denominator);
+                ScaledPixels((2 * scaled + divisor).div_euclid(2 * divisor) as f32)
+            };
             let stroke = |quarters| {
                 if quarters == 0 {
                     ScaledPixels(0.)
@@ -11595,7 +11615,7 @@ mod tests {
                                 offset: None,
                             };
                             let bounds = Bounds::new(
-                                point(snap(origin), snap(-origin)),
+                                point(place(origin), place(-origin)),
                                 size(
                                     stroke(width),
                                     stroke(thickness) * if wavy { 3. } else { 1. },

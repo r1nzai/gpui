@@ -1484,6 +1484,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Set which way this column's rows are sorted, for its heading.
+    fn aria_sort(mut self, direction: accesskit::SortDirection) -> Self {
+        self.interactivity().aria.sort = Some(direction);
+        self
+    }
+
     /// Set the expanded state for this element.
     fn aria_expanded(mut self, expanded: bool) -> Self {
         self.interactivity().aria.expanded = Some(expanded);
@@ -2245,6 +2251,7 @@ pub(crate) struct AriaProperties {
     pub(crate) current: bool,
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
+    pub(crate) sort: Option<accesskit::SortDirection>,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
@@ -3732,6 +3739,9 @@ impl Interactivity {
         }
         if let Some(keyshortcuts) = &self.aria.keyshortcuts {
             node.set_keyboard_shortcut(keyshortcuts.to_string());
+        }
+        if let Some(sort) = self.aria.sort {
+            node.set_sort_direction(sort);
         }
         if let Some(selected) = self.aria.selected {
             node.set_selected(selected);

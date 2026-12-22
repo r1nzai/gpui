@@ -1,9 +1,10 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayerEffects,
-    LayerShadowStyle, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    SharedString, Size, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace,
-    Window, WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    LayerShadowStyle, LayoutId, LineWrapper, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, SharedString, Size, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom,
+    WhiteSpace, Window, WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers,
+    set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -647,6 +648,27 @@ impl TextMeasure {
         true
     }
 
+    /// CSS's min-content width: that of the longest stretch with nowhere to break in it.
+    fn longest_word(&self, window: &Window) -> Pixels {
+        let lines = window
+            .text_system()
+            .shape_text(self.text.clone(), self.font_size, &self.runs, None, None)
+            .log_err()
+            .unwrap_or_default();
+        let mut longest = Pixels::ZERO;
+        for line in &lines {
+            let layout = &line.unwrapped_layout;
+            let mut start = 0;
+            for end in LineWrapper::break_indices(&line.text) {
+                let word = &line.text[start..end];
+                let shown = start + word.trim_end().len();
+                longest = longest.max(layout.x_for_index(shown) - layout.x_for_index(start));
+                start = end;
+            }
+        }
+        Pixels((longest.0 * 64.0).ceil() / 64.0)
+    }
+
     /// Measures the text. The size only depends on the measure's inputs and the space
     /// given, never on what was measured before.
     ///
@@ -676,7 +698,8 @@ impl TextMeasure {
         let wrap_width = if text_style.white_space == WhiteSpace::Normal {
             known_dimensions.width.or(match available_space.width {
                 crate::AvailableSpace::Definite(x) => Some(x),
-                _ => None,
+                crate::AvailableSpace::MinContent => Some(self.longest_word(window)),
+                crate::AvailableSpace::MaxContent => None,
             })
         } else {
             None
