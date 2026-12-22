@@ -720,8 +720,12 @@ impl Primitive {
     }
 
     fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+        let perspective = match self {
+            Primitive::Layer(layer) => layer.perspective,
+            _ => [0.0; 2],
+        };
         self.transformation()
-            .transform_bounds(*self.bounds())
+            .transform_bounds(*self.bounds(), perspective)
             .intersect(&self.content_mask().bounds)
     }
 
@@ -1113,6 +1117,9 @@ pub struct PaintLayer {
     pub opacity: f32,
     /// Where the layer's content is composited.
     pub transformation: TransformationMatrix,
+    /// What a point is nearer or farther by, as CSS's `perspective`: once transformed, it's
+    /// divided by one more than itself times this.
+    pub perspective: [f32; 2],
     /// A gradient whose alpha masks the content, laid out on its bounds, as CSS's `mask-image`.
     pub mask_gradient: Option<(Bounds<ScaledPixels>, Background)>,
     /// A blurred copy of the content's alpha, drawn under it, as CSS's `text-shadow`.
@@ -1137,8 +1144,9 @@ pub struct LayerComposite {
     pub shadow_offset: Point<ScaledPixels>,
     pub mask_bounds: Bounds<ScaledPixels>,
     pub mask_background: Background,
+    pub perspective: [f32; 2],
     /// Keeps the record a whole number of four-word texels for the WebGL decoder.
-    pub pad: [u32; 4],
+    pub pad: [u32; 2],
 }
 
 impl PaintLayer {
@@ -1157,7 +1165,8 @@ impl PaintLayer {
             shadow_offset: self.shadow.map(|shadow| shadow.offset).unwrap_or_default(),
             mask_bounds,
             mask_background,
-            pad: [0; 4],
+            perspective: self.perspective,
+            pad: [0; 2],
         }
     }
 }
@@ -1381,8 +1390,12 @@ impl TransformationMatrix {
     }
 
     /// The smallest bounds that contain `bounds` once it is transformed.
-    pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
-        if *self == Self::unit() {
+    pub(crate) fn transform_bounds(
+        &self,
+        bounds: Bounds<ScaledPixels>,
+        perspective: [f32; 2],
+    ) -> Bounds<ScaledPixels> {
+        if *self == Self::unit() && perspective == [0.0; 2] {
             return bounds;
         }
         let [[xx, xy], [yx, yy]] = self.rotation_scale;
@@ -1394,9 +1407,11 @@ impl TransformationMatrix {
             bounds.bottom_right(),
         ]
         .map(|corner| {
+            let (x, y) = (corner.x.0, corner.y.0);
+            let w = 1.0 + perspective[0] * x + perspective[1] * y;
             Point::new(
-                ScaledPixels(xx * corner.x.0 + xy * corner.y.0 + translate_x),
-                ScaledPixels(yx * corner.x.0 + yy * corner.y.0 + translate_y),
+                ScaledPixels((xx * x + xy * y + translate_x) / w),
+                ScaledPixels((yx * x + yy * y + translate_y) / w),
             )
         });
         let [first, rest @ ..] = corners;

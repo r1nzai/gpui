@@ -536,6 +536,15 @@ impl InteractiveElement for Img {
 impl StatefulInteractiveElement for Img {}
 
 impl ImageSource {
+    /// The image, once it's loaded: None till then, and the current view is drawn again when it is.
+    pub fn load(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        self.use_data(None, window, cx)
+    }
+
     pub(crate) fn use_data(
         &self,
         cache: Option<AnyImageCache>,

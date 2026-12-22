@@ -854,6 +854,7 @@ impl Style {
                 bounds.size.height * layer.origin.y,
             );
         let effects = LayerEffects {
+            tilt: None,
             opacity: layer.opacity,
             scale: size(layer.scale.x, layer.scale.y),
             origin,

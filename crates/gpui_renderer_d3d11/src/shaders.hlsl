@@ -1501,8 +1501,35 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     return output;
 }
 
+// The image's color at a pixel: averaged over the texels under it where the image is drawn
+// smaller than it is.
+float4 sample_image(float2 tile_position, uint sprite_id) {
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 footprint = abs(ddx(tile_position)) + abs(ddy(tile_position));
+    float2 texels = footprint * atlas_size;
+    if (all(texels <= 1.01)) {
+        return t_sprite.SampleLevel(s_sprite, tile_position, 0.0);
+    }
+
+    AtlasTile tile = poly_sprites[sprite_id & ~SIMPLE_PRIMITIVE_FLAG].tile;
+    float2 low = (float2(tile.bounds.origin) + 0.5) / atlas_size;
+    float2 high = (float2(tile.bounds.origin + tile.bounds.size) - 0.5) / atlas_size;
+    // Each tap blends two texels.
+    int2 taps = int2(texels <= 1.01 ? 1.0 : clamp(ceil(texels * 0.5), 2.0, 8.0));
+    float4 sum = 0.0;
+    for (int y = 0; y < taps.y; y++) {
+        for (int x = 0; x < taps.x; x++) {
+            float2 at = tile_position + footprint * ((float2(x, y) + 0.5) / float2(taps) - 0.5);
+            float4 tap = t_sprite.SampleLevel(s_sprite, clamp(at, low, high), 0.0);
+            sum += float4(tap.rgb * tap.a, tap.a);
+        }
+    }
+    return float4(sum.rgb / max(sum.a, 0.0001), sum.a / float(taps.x * taps.y));
+}
+
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    float4 color = sample_image(input.tile_position, input.sprite_id);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return float4(color.rgb, color.a * input.opacity);
     }
@@ -1643,10 +1670,9 @@ struct LayerComposite {
     float2 shadow_offset;
     Bounds mask_bounds;
     Background mask_background;
+    float2 perspective;
     uint pad0;
     uint pad1;
-    uint pad2;
-    uint pad3;
 };
 
 StructuredBuffer<LayerComposite> layer_composites: register(t1);
@@ -1665,10 +1691,12 @@ LayerFragmentInput layer_vertex(uint vertex_id: SV_VertexID, uint instance_id: S
     LayerComposite layer = layer_composites[layer_id];
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     float2 local = layer.bounds.origin + unit_vertex * layer.bounds.size;
-    float2 screen = mul(local, layer.transformation.rotation_scale) + layer.transformation.translation;
+    float2 turned = mul(local, layer.transformation.rotation_scale) + layer.transformation.translation;
+    float depth = 1.0 + dot(layer.perspective, local);
 
     LayerFragmentInput output;
-    output.position = to_device_position_impl(screen);
+    // With its depth in w, the texture is interpolated in perspective.
+    output.position = to_device_position_impl(turned / depth) * depth;
     output.uv = unit_vertex;
     output.local = local;
     output.layer_id = layer_id;

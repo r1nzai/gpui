@@ -1554,9 +1554,37 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     return out;
 }
 
+// The image's color at a pixel: averaged over the texels under it where the image is drawn
+// smaller than it is.
+fn sample_image(tile_position: vec2<f32>, sprite_id: u32) -> vec4<f32> {
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let footprint = abs(dpdx(tile_position)) + abs(dpdy(tile_position));
+    let texels = footprint * atlas_size;
+    if (all(texels <= vec2<f32>(1.01))) {
+        return textureSampleLevel(t_sprite, s_sprite, tile_position, 0.0);
+    }
+
+    let tile = load_poly_sprite(sprite_id & ~SIMPLE_PRIMITIVE_FLAG).tile;
+    let low = (vec2<f32>(tile.bounds.origin) + 0.5) / atlas_size;
+    let high = (vec2<f32>(tile.bounds.origin + tile.bounds.size) - 0.5) / atlas_size;
+    // Each tap blends two texels.
+    let taps = vec2<i32>(select(clamp(ceil(texels * 0.5), vec2<f32>(2.0), vec2<f32>(8.0)),
+        vec2<f32>(1.0), texels <= vec2<f32>(1.01)));
+    var sum = vec4<f32>(0.0);
+    for (var y = 0; y < taps.y; y++) {
+        for (var x = 0; x < taps.x; x++) {
+            let offset = (vec2<f32>(vec2<i32>(x, y)) + 0.5) / vec2<f32>(taps) - 0.5;
+            let at = clamp(tile_position + footprint * offset, low, high);
+            let tap = textureSampleLevel(t_sprite, s_sprite, at, 0.0);
+            sum += vec4<f32>(tap.rgb * tap.a, tap.a);
+        }
+    }
+    return vec4<f32>(sum.rgb / max(sum.a, 0.0001), sum.a / f32(taps.x * taps.y));
+}
+
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    var color = textureSample(t_sprite, s_sprite, input.tile_position);
+    var color = sample_image(input.tile_position, input.sprite_id);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
     }
@@ -1740,10 +1768,9 @@ struct LayerComposite {
     shadow_offset: vec2<f32>,
     mask_bounds: Bounds,
     mask_background: Background,
+    perspective: vec2<f32>,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
-    pad3: u32,
 }
 
 @group(2) @binding(2) var t_layer_mask: texture_2d<f32>;
@@ -1761,10 +1788,12 @@ fn vs_layer(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) inst
     let layer = load_layer(instance_id);
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let local = layer.bounds.origin + unit_vertex * layer.bounds.size;
-    let screen = transpose(layer.transformation.rotation_scale) * local + layer.transformation.translation;
+    let turned = transpose(layer.transformation.rotation_scale) * local + layer.transformation.translation;
+    let depth = 1.0 + dot(layer.perspective, local);
 
     var out = LayerVarying();
-    out.position = to_device_position_impl(screen);
+    // With its depth in w, the texture is interpolated in perspective.
+    out.position = to_device_position_impl(turned / depth) * depth;
     out.uv = unit_vertex;
     out.local = local;
     out.layer_id = instance_id;

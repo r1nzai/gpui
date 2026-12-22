@@ -341,8 +341,7 @@ fn load_layer(instance_id: u32) -> LayerComposite {
         read_vec2_f32(&cursor),
         read_bounds(&cursor),
         read_background(&cursor),
-        0u,
-        0u,
+        read_vec2_f32(&cursor),
         0u,
         0u,
     );

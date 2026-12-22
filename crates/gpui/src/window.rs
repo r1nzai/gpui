@@ -17,11 +17,11 @@ use crate::{
     LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
     MouseEvent, MouseMoveEvent, MouseUpEvent, PaintLayer, PaintedPath, Path, PathHash, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
-    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, SpriteMask, StrikethroughStyle, Style, SubpixelSprite,
-    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Radians, Render,
+    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimation, SpriteAnimationId, SpriteMask, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
@@ -5482,11 +5482,7 @@ impl Window {
                 )
             });
         }
-        let origin = effects.origin.scale(scale_factor);
-        let transformation = TransformationMatrix::unit()
-            .translate(origin + effects.translate.scale(scale_factor))
-            .scale(effects.scale)
-            .translate(-origin);
+        let (transformation, perspective) = effects.matrix(scale_factor);
         let outer_mask = self.content_mask();
         // What could show once transformed: the outer clip, mapped back into the content.
         let inner_mask = ContentMask {
@@ -5499,6 +5495,7 @@ impl Window {
             content_mask: self.snapped_content_mask(),
             opacity: effects.opacity * self.element_opacity(),
             transformation,
+            perspective,
             mask_gradient: effects.mask_gradient.map(|(background, bounds)| {
                 (bounds.scale(scale_factor), background.scale(scale_factor))
             }),
@@ -9107,6 +9104,9 @@ pub struct LayerEffects {
     pub opacity: f32,
     /// Scales the layer about `origin`, as CSS's `scale`.
     pub scale: Size<f32>,
+    /// Leans the layer about `origin`, before it's scaled, as CSS's
+    /// `perspective() rotateX() rotateY()`.
+    pub tilt: Option<LayerTilt>,
     /// The point the layer scales about, as CSS's `transform-origin`.
     pub origin: Point<Pixels>,
     /// Moves the layer, as CSS's `translate`.
@@ -9118,6 +9118,17 @@ pub struct LayerEffects {
     /// What's behind the layer, blurred under it where it lands and fading with it, as CSS's
     /// `backdrop-filter` on an element with a transform or `opacity`.
     pub backdrop: Option<BackdropStyle>,
+}
+
+/// A layer turned in depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerTilt {
+    /// The turn about the horizontal axis: positive takes the top edge away.
+    pub x: Radians,
+    /// The turn about the vertical axis: positive takes the right edge away.
+    pub y: Radians,
+    /// How far away it's looked at from: nearer exaggerates the depth.
+    pub perspective: Pixels,
 }
 
 /// A box blurring what's behind it, as CSS's `backdrop-filter: blur() saturate()`.
@@ -9138,6 +9149,7 @@ impl Default for LayerEffects {
         Self {
             opacity: 1.,
             scale: size(1., 1.),
+            tilt: None,
             origin: Point::default(),
             translate: Point::default(),
             mask_gradient: None,
@@ -9148,6 +9160,45 @@ impl Default for LayerEffects {
 }
 
 impl LayerEffects {
+    /// The layer's matrix and perspective, in device pixels: the point `p` lands at
+    /// `matrix(p) / (1 + perspective · p)`.
+    fn matrix(&self, scale_factor: f32) -> (TransformationMatrix, [f32; 2]) {
+        let origin = self.origin.scale(scale_factor);
+        let to = origin + self.translate.scale(scale_factor);
+        let flat = TransformationMatrix::unit()
+            .translate(to)
+            .scale(self.scale)
+            .translate(-origin);
+        let Some(tilt) = self.tilt else {
+            return (flat, [0.; 2]);
+        };
+        let (sin_x, cos_x) = tilt.x.0.sin_cos();
+        let (sin_y, cos_y) = tilt.y.0.sin_cos();
+        let away = tilt.perspective.0 * scale_factor;
+        // How the depth of a point turned about `origin` divides it.
+        let depth = [sin_y * cos_x / away, -sin_x / away];
+        let turned = TransformationMatrix::unit()
+            .scale(self.scale)
+            .compose(TransformationMatrix {
+                rotation_scale: [[cos_y, 0.], [sin_y * sin_x, cos_x]],
+                translation: [0.; 2],
+            })
+            .rotation_scale;
+        let (from, to) = ([origin.x.0, origin.y.0], [to.x.0, to.y.0]);
+        let whole = 1. - depth[0] * from[0] - depth[1] * from[1];
+        let cell = |row: usize, column: usize| turned[row][column] + to[row] * depth[column];
+        let moved =
+            |row: usize| to[row] * whole - turned[row][0] * from[0] - turned[row][1] * from[1];
+        let matrix = TransformationMatrix {
+            rotation_scale: [
+                [cell(0, 0) / whole, cell(0, 1) / whole],
+                [cell(1, 0) / whole, cell(1, 1) / whole],
+            ],
+            translation: [moved(0) / whole, moved(1) / whole],
+        };
+        (matrix, depth.map(|d| d / whole))
+    }
+
     /// Where `bounds` in the layer lands on screen.
     fn transform(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
         let land = |p: Point<Pixels>| {
@@ -9251,6 +9302,48 @@ mod tests {
         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
+
+    #[test]
+    fn a_tilted_layer_leans_about_its_origin() {
+        use crate::{LayerEffects, LayerTilt, Radians};
+
+        let land = |tilt: LayerTilt, x: f32, y: f32| {
+            let effects = LayerEffects {
+                tilt: Some(tilt),
+                origin: point(px(100.), px(50.)),
+                translate: point(px(10.), px(0.)),
+                scale: size(2., 2.),
+                ..LayerEffects::default()
+            };
+            let (matrix, [dx, dy]) = effects.matrix(2.);
+            let at = matrix.apply(point(px(x * 2.), px(y * 2.)));
+            let w = 1. + (dx * x + dy * y) * 2.;
+            (at.x.0 / w / 2., at.y.0 / w / 2.)
+        };
+        let tilt = |x: f32, y: f32| LayerTilt {
+            x: Radians(x.to_radians()),
+            y: Radians(y.to_radians()),
+            perspective: px(1000.),
+        };
+        let near = |(x, y): (f32, f32), (to_x, to_y): (f32, f32)| {
+            assert!(
+                (x - to_x).abs() < 0.01 && (y - to_y).abs() < 0.01,
+                "{x}, {y}"
+            );
+        };
+        near(land(tilt(6., 6.), 100., 50.), (110., 50.));
+        near(land(tilt(0., 0.), 110., 60.), (130., 70.));
+        // Turned a sixth, the right edge is half as far across and 86.6px away.
+        near(
+            land(tilt(0., 60.), 200., 50.),
+            (110. + 2. * 50. / 1.0866, 50.),
+        );
+        // And the top one, the other way.
+        near(
+            land(tilt(30., 0.), 100., 0.),
+            (110., 50. - 2. * 43.301 / 1.025),
+        );
+    }
 
     #[gpui::test]
     async fn test_focus_handle_release(cx: &mut TestAppContext) {

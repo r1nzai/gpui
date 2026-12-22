@@ -3630,6 +3630,7 @@ mod tests {
             content_mask: ContentMask { bounds: everything },
             opacity,
             transformation: gpui::TransformationMatrix::unit().translate(translation),
+            perspective: [0.0; 2],
             mask_gradient: None,
             shadow: None,
             content: Default::default(),
@@ -3657,6 +3658,84 @@ mod tests {
         let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
         assert_pixel(&image, 8, 16, WHITE);
         assert_pixel(&image, 40, 16, [255, 128, 128, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_draws_a_layer_in_perspective() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::white()));
+        scene.push_effects(gpui::PaintLayer {
+            // Twice as far away at x = 32.
+            perspective: [1.0 / 32.0, 0.0],
+            ..layer(1.0, Point::default())
+        });
+        scene.insert_primitive(solid_quad(0.0, 0.0, 16.0, 32.0, gpui::red()));
+        scene.insert_primitive(solid_quad(16.0, 0.0, 16.0, 32.0, gpui::blue()));
+        scene.pop_effects();
+        scene.finish();
+
+        // x lands at x / (1 + x / 32): 16 at 10.7, not halfway to the end's 16.
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+        assert_pixel(&image, 9, 4, RED);
+        assert_pixel(&image, 12, 4, BLUE);
+        assert_pixel(&image, 20, 4, WHITE);
+        // The far edge is half as tall.
+        assert_pixel(&image, 14, 12, BLUE);
+        assert_pixel(&image, 14, 28, WHITE);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_averages_a_shrunk_image() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        // Columns of three red texels and a blue one (BGRA), drawn at a quarter of the size.
+        let pixels: Vec<u8> = (0..64 * 64)
+            .flat_map(|i| {
+                if i % 4 == 3 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            })
+            .collect();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Image(gpui::RenderImageParams {
+                    image_id: gpui::ImageId(1),
+                    frame_index: 0,
+                }),
+                &mut || Ok(Some((device_size(64, 64), pixels.as_slice().into()))),
+            )?
+            .expect("a tile");
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: Size {
+                width: ScaledPixels(16.0),
+                height: ScaledPixels(16.0),
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(16, 16))?;
+        assert_pixel(&image, 0, 0, [191, 0, 64, 255]);
+        assert_pixel(&image, 8, 8, [191, 0, 64, 255]);
+        assert_pixel(&image, 15, 15, [191, 0, 64, 255]);
         Ok(())
     }
 
