@@ -8563,6 +8563,17 @@ impl Window {
         (key, state)
     }
 
+    /// Keeps the state of the elements under `global_id` that aren't drawn this frame, as a
+    /// browser keeps a hidden element's: what's typed in a closed popup is there when it opens.
+    pub fn retain_element_state(&mut self, global_id: &GlobalElementId) {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let hidden = self.rendered_frame.element_states.keys();
+        let hidden = hidden.filter(|(id, _)| id.starts_with(global_id));
+        self.next_frame
+            .accessed_element_states
+            .extend(hidden.cloned());
+    }
+
     #[inline(never)]
     fn insert_element_state(
         &mut self,
