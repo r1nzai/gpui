@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anyhow::{Context as _, Result};
 use gpui::{
     Backdrop, BorderStyle, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla, PaintLayer,
-    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, ScaledPixels, Scene, Size,
+    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, ScaledPixels, Scene, Shadow, Size,
 };
 
 const TOLERANCE: u8 = 3;
@@ -42,6 +42,79 @@ fn layer(opacity: f32, translation: Point<ScaledPixels>) -> PaintLayer {
         content: Default::default(),
         mask: None,
     }
+}
+
+/// A box-shadow is the gaussian blur of its shape, at the ends and corners of a wide low box
+/// (a button's glow) as along its sides.
+#[test]
+fn blurs_a_shadow_evenly_around_its_shape() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let (width, height) = (200, 140);
+    for (w, h, radius, sigma) in [
+        (108., 28., 8., 12.),
+        (90., 24., 12., 6.),
+        (100., 60., 18., 4.),
+        (60., 60., 30., 2.),
+    ] {
+        let bounds = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let everything = bounds(0., 0., width as f32, height as f32);
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 200., 140., gpui::black()));
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(sigma),
+            bounds: everything,
+            corner_radii: Corners::default(),
+            content_mask: ContentMask { bounds: everything },
+            color: gpui::white(),
+            shape_bounds: bounds(100. - w / 2., 70. - h / 2., w, h),
+            shape_corner_radii: Corners::all(ScaledPixels(radius)),
+            element_bounds: bounds(-20., -20., 1., 1.),
+            inset: false.into(),
+            pad: 0,
+        });
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(width, height))?;
+        for y in (0..height as usize).step_by(5) {
+            for x in (0..width as usize).step_by(5) {
+                let from_center = (x as f32 + 0.5 - 100., y as f32 + 0.5 - 70.);
+                let blurred = blurred_shape(from_center, (w, h), radius, sigma);
+                let [drawn, ..] = rgba_pixel(&image, x, y);
+                assert!(
+                    (f32::from(drawn) - blurred * 255.).abs() <= f32::from(TOLERANCE),
+                    "{w}x{h} rounded {radius} blurred {sigma}, at {from_center:?}: \
+                     {drawn}, not {}",
+                    blurred * 255.
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The gaussian blur of a rounded rectangle, summed over its shape.
+fn blurred_shape((x, y): (f32, f32), (w, h): (f32, f32), radius: f32, sigma: f32) -> f32 {
+    const STEP: f32 = 0.25;
+    let gauss = |d: f32| {
+        (-d * d / (2. * sigma * sigma)).exp() * STEP / (sigma * (2. * std::f32::consts::PI).sqrt())
+    };
+    let steps = |length: f32| {
+        (0..(length / STEP) as usize).map(move |i| (i as f32 + 0.5) * STEP - length / 2.)
+    };
+    steps(h)
+        .map(|v| {
+            let past = (v.abs() - (h / 2. - radius)).max(0.);
+            let half = w / 2. - radius + (radius * radius - past * past).sqrt();
+            let row: f32 = steps(w)
+                .filter(|u| u.abs() <= half)
+                .map(|u| gauss(x - u))
+                .sum();
+            row * gauss(y - v)
+        })
+        .sum()
 }
 
 #[test]

@@ -8,7 +8,7 @@ This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1
 - Layers: opacity, scale, translate, perspective tilt and masks for a whole subtree, and `paint_effects` for custom ones.
 - Radial gradients (`radial_gradient`), linear gradients with up to four stops (`linear_gradient_stops`) and dot grids (`dot_grid`), interpolated as CSS does.
 - Backgrounds clipped to text or to the border (`background_clip`), text shadows, and drop shadows that follow a layer's shape.
-- Shadows as CSS draws them: only outside the element, inset ones on the padding box.
+- Shadows as CSS draws them: only outside the element, inset ones on the padding box, and blurred exactly, so a glow is as even at the corners as along the sides.
 - Borders painted under an element's children.
 - View transitions: a still picture of the window with the new page drawn under it.
 

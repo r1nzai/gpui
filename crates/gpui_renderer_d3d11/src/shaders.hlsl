@@ -977,18 +977,10 @@ struct Shadow {
     uint pad; // align to 8 bytes
 };
 
-struct PreparedBlurredRoundedRect {
-    nointerpolation float4 shape: TEXCOORD1;
-    nointerpolation float4 r1: TEXCOORD2;
-    nointerpolation float4 exponent: TEXCOORD3;
-    nointerpolation float4 scale: TEXCOORD4;
-};
-
 struct ShadowFragmentInput {
     nointerpolation uint shadow_id: TEXCOORD0;
     float4 position: SV_Position;
     nointerpolation float4 color: COLOR;
-    PreparedBlurredRoundedRect blur;
 };
 
 StructuredBuffer<Shadow> shadows: register(t1);
@@ -1000,55 +992,50 @@ float erf7(float x) {
     return x / sqrt(1. + x * x);
 }
 
-// Raph Levien's blurred rounded rectangle approximation, whose blur s is sigma * sqrt(2):
-// https://raphlinus.github.io/graphics/2020/04/21/blurred-rounded-rects.html
-PreparedBlurredRoundedRect prepare_blurred_rounded_rect(float2 size, Corners corner_radii, float sigma) {
-    float s = max(sigma * sqrt(2.), 1e-6);
-    float s_inv = 1. / s;
-    float min_edge = min(size.x, size.y);
-    float r_max = 0.5 * min_edge;
-    float4 radii = float4(corner_radii.top_left, corner_radii.top_right,
-                          corner_radii.bottom_right, corner_radii.bottom_left);
-    float4 r0 = min(sqrt(radii * radii + 1.15 * 1.15 * s * s), r_max);
-    float4 r1 = min(sqrt(radii * radii + 4. * s * s), r_max);
+// A rounded rectangle blurred by a gaussian of `sigma`, `point` away from its center: the blur of
+// the square-cornered one, which has a closed form, less what each corner's rounding cuts off.
+// That is integrated along the corner's arc, by Gauss and Legendre's 8 points.
+float blurred_rounded_rect(float2 p, float2 size, Corners corner_radii, float sigma) {
+    static const float2 GAUSS[4] = {
+        float2(0.18343464, 0.36268378), float2(0.52553241, 0.31370665),
+        float2(0.79666648, 0.22238103), float2(0.96028986, 0.10122854),
+    };
+    static const float2 SIDES[4] = { float2(-1., -1.), float2(1., -1.), float2(1., 1.), float2(-1., 1.) };
+    float k = 1. / (sigma * sqrt(2.));
+    float reach = 3. * sigma;
+    float2 half_size = size / 2.;
+    float alpha = 0.25 * (erf7((p.x + half_size.x) * k) - erf7((p.x - half_size.x) * k))
+                       * (erf7((p.y + half_size.y) * k) - erf7((p.y - half_size.y) * k));
+    float4 radii = min(float4(corner_radii.top_left, corner_radii.top_right,
+                              corner_radii.bottom_right, corner_radii.bottom_left),
+                       min(half_size.x, half_size.y));
 
-    float2 half_extent = 0.5 * s_inv * size;
-    float delta = 1.25 * s * (exp(-half_extent.x * half_extent.x) - exp(-half_extent.y * half_extent.y));
-    float2 adjusted_size = float2(size.x + min(delta, 0.), size.y - max(delta, 0.));
-    float4 peak = s_inv * 0.5 * (max(adjusted_size.x, adjusted_size.y) - 0.5 * radii);
-
-    PreparedBlurredRoundedRect output;
-    output.shape = float4(0.5 * adjusted_size, s_inv, min_edge);
-    output.r1 = r1;
-    output.exponent = 2. * r1 / r0;
-    output.scale = 0.5 * float4(erf7(peak.x), erf7(peak.y), erf7(peak.z), erf7(peak.w));
-    return output;
-}
-
-float pick_corner(float2 center_to_point, float4 values) {
-    Corners corners = { values.x, values.y, values.z, values.w };
-    return pick_corner_radius(center_to_point, corners);
-}
-
-float blurred_rounded_rect(float2 center_to_point, PreparedBlurredRoundedRect prepared) {
-    float r1 = pick_corner(center_to_point, prepared.r1);
-    float exponent = pick_corner(center_to_point, prepared.exponent);
-    float scale = pick_corner(center_to_point, prepared.scale);
-    float s_inv = prepared.shape.z;
-    float min_edge = prepared.shape.w;
-
-    float2 p0 = abs(center_to_point) - (prepared.shape.xy - r1);
-    float2 p1 = max(p0, 0.);
-    float d_pos;
-    [branch] if (p1.x > 0. && p1.y > 0.) {
-        d_pos = pow(pow(p1.x, exponent) + pow(p1.y, exponent), 1. / exponent);
-    } else {
-        d_pos = p1.x + p1.y;
+    [loop] for (uint corner = 0u; corner < 4u; corner++) {
+        float r = radii[corner];
+        // From the arc's center, outward.
+        float2 q = p * SIDES[corner] - (half_size - r);
+        if (r <= 0. || min(q.x, q.y) <= -reach || max(q.x, q.y) >= r + reach) {
+            continue;
+        }
+        // Across the arc where it's flatter, the slice at each angle hardly changes.
+        float along = min(q.x, q.y);
+        float across = max(q.x, q.y);
+        float from = asin(clamp((along - reach) / r, 0., 1.));
+        float to = asin(clamp((along + reach) / r, 0., 1.));
+        float middle = (from + to) / 2.;
+        float extent = (to - from) / 2.;
+        float square = erf7((r - across) * k);
+        float cut = 0.;
+        [unroll] for (uint i = 0u; i < 8u; i++) {
+            float2 node = GAUSS[i / 2u];
+            float angle = middle + ((i & 1u) != 0u ? node.x : -node.x) * extent;
+            float arc = r * cos(angle);
+            float away = (along - r * sin(angle)) * k;
+            cut += node.y * exp(-away * away) * (square - erf7((arc - across) * k)) * arc;
+        }
+        alpha -= 0.5 * cut * extent * k / sqrt(M_PI_F);
     }
-
-    float d_neg = min(max(p0.x, p0.y), 0.);
-    float d = d_pos + d_neg - r1;
-    return scale * (erf7(s_inv * (min_edge + d)) - erf7(s_inv * d));
+    return saturate(alpha);
 }
 
 ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
@@ -1064,7 +1051,6 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
     output.position = device_position;
     output.color = color;
     output.shadow_id = shadow_id;
-    output.blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii, shadow.blur_radius);
 
     return output;
 }
@@ -1078,7 +1064,8 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         alpha = saturate(0.5 - distance);
     } else {
         float2 center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.;
-        alpha = blurred_rounded_rect(input.position.xy - center, input.blur);
+        alpha = blurred_rounded_rect(input.position.xy - center, shadow.shape_bounds.size,
+                                     shadow.shape_corner_radii, shadow.blur_radius);
     }
 
     if (shadow.inset != 0u) {

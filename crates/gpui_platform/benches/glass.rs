@@ -1,4 +1,4 @@
-//! What backdrop blur and layers cost the GPU, over an app-like page: `cargo bench --bench glass`
+//! What backdrop blur, layers and shadows cost the GPU, over an app-like page: `cargo bench --bench glass`
 //! prints each scene's median GPU time and shaded pixels, and how the medians of several
 //! rounds spread.
 //!
@@ -11,8 +11,8 @@ use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Backdrop, Background, BorderStyle, Bounds, ContentMask, Corners,
     DevicePixels, Edges, Hsla, ImageId, LayerShadow, PaintLayer, PlatformHeadlessRenderer,
-    PolychromeSprite, Quad, RenderImageParams, ScaledPixels, Scene, Size, TransformationMatrix,
-    hsla, point, size,
+    PolychromeSprite, Quad, RenderImageParams, ScaledPixels, Scene, Shadow, Size,
+    TransformationMatrix, hsla, point, size,
 };
 
 const ROUNDS: usize = 7;
@@ -95,6 +95,16 @@ fn scenes(noise: &AtlasTile, width: f32, height: f32) -> Vec<(&'static str, Scen
     };
     vec![
         ("no glass", scene(&|_| {})),
+        (
+            "glowing cards",
+            scene(&|scene| {
+                for at in 0..12 {
+                    let (x, y) = (40. + (at % 4) as f32 * 270., 60. + (at / 4) as f32 * 220.);
+                    scene.insert_primitive(glow(rectangle(x, y, 240., 180.), 18.));
+                    scene.insert_primitive(glow(rectangle(x + 60., y + 120., 120., 40.), 12.));
+                }
+            }),
+        ),
         (
             "one panel",
             scene(&|scene| scene.insert_primitive(panel(300., 200.))),
@@ -350,6 +360,22 @@ fn quad(x: f32, y: f32, width: f32, height: f32, color: Hsla, radius: f32) -> Qu
         border_widths: Edges::default(),
         background_clip: Default::default(),
         pad: [0; 3],
+    }
+}
+
+fn glow(bounds: Bounds<ScaledPixels>, sigma: f32) -> Shadow {
+    Shadow {
+        order: 0,
+        blur_radius: ScaledPixels(sigma),
+        bounds: bounds.dilate(ScaledPixels(sigma * 3.)),
+        corner_radii: Corners::all(ScaledPixels(16.)),
+        content_mask: everything(),
+        color: hsla(0.7, 0.9, 0.6, 0.5),
+        shape_bounds: bounds,
+        shape_corner_radii: Corners::all(ScaledPixels(16.)),
+        element_bounds: bounds,
+        inset: false.into(),
+        pad: 0,
     }
 }
 
