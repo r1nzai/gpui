@@ -386,6 +386,9 @@ impl Scene {
             Some(bounds) => bounds.union(&painted),
             None => painted,
         });
+        if primitive.is_transparent() {
+            return false;
+        }
 
         let kind = primitive.kind();
         if let Primitive::NativeView(native_view) = primitive.as_ref()
@@ -904,6 +907,23 @@ impl Primitive {
         self.transformation()
             .transform_bounds(*self.bounds(), perspective)
             .intersect(&self.content_mask().bounds)
+    }
+
+    /// Whether it leaves the frame as it was, though a renderer would work to draw it.
+    fn is_transparent(&self) -> bool {
+        match self {
+            Primitive::Backdrop(backdrop) => backdrop.opacity <= 0.,
+            Primitive::Layer(layer) => layer.opacity <= 0. && layer.water.is_none(),
+            Primitive::Shadow(_)
+            | Primitive::Quad(_)
+            | Primitive::Path(_)
+            | Primitive::Underline(_)
+            | Primitive::MonochromeSprite(_)
+            | Primitive::SubpixelSprite(_)
+            | Primitive::PolychromeSprite(_)
+            | Primitive::Surface(_)
+            | Primitive::NativeView(_) => false,
+        }
     }
 
     /// The bounds that place the primitive in the drawing order. A backdrop
@@ -2292,5 +2312,42 @@ mod tests {
         ] {
             assert_eq!(hidden.blur_regions(frame), None);
         }
+    }
+
+    #[test]
+    fn what_is_transparent_is_not_drawn() {
+        let mask = ContentMask { bounds: square(0.) };
+        let layer = |opacity, water| PaintLayer {
+            order: 0,
+            bounds: square(0.),
+            layer_mask: mask,
+            content_mask: mask,
+            opacity,
+            transformation: TransformationMatrix::unit(),
+            perspective: [0.; 2],
+            mask_gradient: None,
+            shadow: None,
+            water,
+            content: Default::default(),
+            mask: None,
+        };
+        let mut scene = Scene::default();
+        scene.push_effects(layer(0., None));
+        scene.insert_primitive(quad(0.));
+        scene.pop_effects();
+        scene.insert_primitive(Backdrop {
+            blur: 4.,
+            bounds: square(0.),
+            content_mask: mask,
+            ..Default::default()
+        });
+        assert_eq!(scene.batches().count(), 0);
+
+        scene.push_effects(layer(0.5, None));
+        scene.insert_primitive(quad(0.));
+        scene.pop_effects();
+        // Water shows whatever its layer's opacity.
+        scene.insert_primitive(layer(0., Some(LayerWater::default())));
+        assert_eq!(scene.paint_layers.len(), 2);
     }
 }
