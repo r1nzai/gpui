@@ -340,6 +340,25 @@ fn a_backdrop_looks_the_same_clipped() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "Metal draws no backdrops yet")]
+fn a_slight_blur_shows_nothing_painted_after_it() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let whole = area(0.0, 0.0, 64.0, 32.0);
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::white()));
+    scene.insert_primitive(backdrop(area(9.0, 0.0, 24.0, 32.0), whole, 0.5));
+    scene.insert_primitive(solid_quad(35.0, 0.0, 8.0, 32.0, gpui::black()));
+    scene.finish();
+
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+    for x in 9..33 {
+        assert_eq!(rgba_pixel(&image, x, 16), WHITE, "at {x}");
+    }
+    assert_pixel(&image, 38, 16, BLACK);
+    Ok(())
+}
+
 fn area(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
     Bounds {
         origin: Point {

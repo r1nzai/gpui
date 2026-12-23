@@ -913,7 +913,10 @@ impl Primitive {
             Primitive::Backdrop(backdrop) => backdrop
                 .bounds
                 .intersect(&backdrop.content_mask.bounds)
-                .dilate(ScaledPixels(backdrop.blur * BACKDROP_BLUR_REACH)),
+                // However little it blurs, it samples a picture shrunk by its scale.
+                .dilate(ScaledPixels(
+                    (backdrop.blur * BACKDROP_BLUR_REACH).max(2. * BACKDROP_SCALE),
+                )),
             _ => self.clipped_bounds(),
         }
     }
