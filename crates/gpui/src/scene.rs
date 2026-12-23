@@ -9,8 +9,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    AtlasTextureId, AtlasTile, Background, Bounds, Corners, DevicePixels, Edges, Hsla, Path,
+    PathCurve, PathTile, Pixels, Point, ScaledPixels, Size, TimedTransformation,
+    TransformationMatrix, path::PathTiles, point,
 };
 use smallvec::SmallVec;
 use std::{
@@ -1406,6 +1407,160 @@ pub struct Backdrop {
     pub corner_radii: Corners<ScaledPixels>,
 }
 
+/// Backdrops are blurred at a quarter of the frame's resolution.
+pub const BACKDROP_SCALE: f32 = 4.;
+
+/// How many texels a blur pass samples to each side, at most.
+const BLUR_PASS_REACH: f32 = 48.;
+
+/// The texels each pass of a backdrop's blur has to write for the backdrop to look as if the
+/// whole frame had been blurred, each in its own target's texels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackdropBlurRegions {
+    /// What is read of the frame.
+    pub frame: Bounds<DevicePixels>,
+    /// The frame at half its size.
+    pub half: Bounds<DevicePixels>,
+    /// The frame at a quarter of its size.
+    pub quarter: Bounds<DevicePixels>,
+    /// The quarter blurred across.
+    pub across: Bounds<DevicePixels>,
+    /// That blurred down, which the backdrop samples.
+    pub down: Bounds<DevicePixels>,
+}
+
+impl Backdrop {
+    /// What has to be blurred to draw the backdrop in a frame of this size, or `None` if none
+    /// of it shows.
+    pub fn blur_regions(&self, frame: Size<DevicePixels>) -> Option<BackdropBlurRegions> {
+        let shown = self.bounds.intersect(&self.content_mask.bounds);
+        let sigma = self.blur / BACKDROP_SCALE;
+        let [x, y] = [
+            (
+                shown.origin.x,
+                shown.size.width,
+                self.bounds.origin.x,
+                self.bounds.size.width,
+                frame.width,
+            ),
+            (
+                shown.origin.y,
+                shown.size.height,
+                self.bounds.origin.y,
+                self.bounds.size.height,
+                frame.height,
+            ),
+        ]
+        .map(|(shown, shown_size, start, size, frame)| {
+            let texels = frame.0 as f32;
+            let shown = Span {
+                start: shown.0.floor().max(0.) / texels,
+                end: (shown.0 + shown_size.0).ceil().min(texels) / texels,
+            };
+            let mirror = Span {
+                start: start.0 / texels,
+                end: (start.0 + size.0) / texels,
+            };
+            (shown, mirror, frame.0)
+        });
+        if self.opacity <= 0. || x.0.start >= x.0.end || y.0.start >= y.0.end {
+            return None;
+        }
+        // Back from what the backdrop samples to what each pass before that has to write.
+        let axis = |(shown, mirror, frame): (Span, Span, i32), reach_across, reach_down| {
+            let (half, quarter) = ((frame + 1) / 2, (frame + 3) / 4);
+            let down = shown.texels(quarter);
+            let across = Span::of(&down, quarter)
+                .blurred(mirror, sigma, reach_down, quarter)
+                .texels(quarter);
+            let copied = Span::of(&across, quarter)
+                .blurred(mirror, sigma, reach_across, quarter)
+                .texels(quarter);
+            let halved = Span::of(&copied, quarter).texels(half);
+            let read = Span::of(&halved, half).texels(frame);
+            [read, halved, copied, across, down]
+        };
+        let reach = (sigma * BACKDROP_BLUR_REACH).ceil().min(BLUR_PASS_REACH);
+        let (x, y) = (axis(x, reach, 0.), axis(y, 0., reach));
+        let region = |pass: usize| {
+            Bounds::from_corners(
+                point(DevicePixels(x[pass].start), DevicePixels(y[pass].start)),
+                point(DevicePixels(x[pass].end), DevicePixels(y[pass].end)),
+            )
+        };
+        Some(BackdropBlurRegions {
+            frame: region(0),
+            half: region(1),
+            quarter: region(2),
+            across: region(3),
+            down: region(4),
+        })
+    }
+}
+
+/// A stretch of a texture along one axis, in texture coordinates.
+#[derive(Clone, Copy)]
+struct Span {
+    start: f32,
+    end: f32,
+}
+
+impl Span {
+    fn of(texels: &Range<i32>, size: i32) -> Self {
+        Self {
+            start: texels.start as f32 / size as f32,
+            end: texels.end as f32 / size as f32,
+        }
+    }
+
+    /// The texels that sampling anywhere in the span can read: linear filtering's half texel to
+    /// each side, and as much again for what the GPU rounds.
+    fn texels(self, size: i32) -> Range<i32> {
+        let texel = |at: f32| (at * size as f32) as i32;
+        let start = texel((self.start - 1. / size as f32).max(0.));
+        let end = (self.end * size as f32 + 1.).ceil() as i32;
+        start.min(size - 1)..end.clamp(1, size)
+    }
+
+    /// Where a blur pass samples to write the span, as the shader's `blur_fragment` does:
+    /// mirrored into `mirror`, then up to `reach` texels to each side, mirrored again.
+    fn blurred(self, mirror: Self, sigma: f32, reach: f32, size: i32) -> Self {
+        if sigma <= 0. {
+            return self;
+        }
+        let reach = reach / size as f32;
+        let middle = self.mirrored(mirror);
+        let sides = Self {
+            start: middle.start - reach,
+            end: middle.end + reach,
+        }
+        .mirrored(mirror);
+        Self {
+            start: middle.start.min(sides.start),
+            end: middle.end.max(sides.end),
+        }
+    }
+
+    /// The least and greatest of the shader's `mirror_into` over the span.
+    fn mirrored(self, mirror: Self) -> Self {
+        let distance = |from: f32, to: f32| {
+            let nearest = if from <= 0. && to >= 0. {
+                0.
+            } else {
+                from.abs().min(to.abs())
+            };
+            (nearest, from.abs().max(to.abs()))
+        };
+        let (near, far) = distance(self.start - mirror.start, self.end - mirror.start);
+        let (start, end) = (mirror.start + near, mirror.start + far);
+        let (near, far) = distance(mirror.end - end, mirror.end - start);
+        Self {
+            start: mirror.end - far,
+            end: mirror.end - near,
+        }
+    }
+}
+
 impl From<Backdrop> for Primitive {
     fn from(backdrop: Backdrop) -> Self {
         Primitive::Backdrop(backdrop)
@@ -1787,7 +1942,7 @@ impl From<PaintedPath> for Primitive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{point, size};
+    use crate::size;
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -2079,5 +2234,60 @@ mod tests {
         assert_eq!(nested.quads.len(), direct.quads.len());
         assert_eq!(nested.underlines.len(), direct.underlines.len());
         assert_eq!(nested.native_views.len(), direct.native_views.len());
+    }
+
+    #[test]
+    fn a_backdrop_blurs_little_more_than_it_shows() {
+        let frame = size(DevicePixels(3840), DevicePixels(2160));
+        let area = |x, y, width, height| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let backdrop = Backdrop {
+            blur: 24.,
+            opacity: 1.,
+            bounds: area(400., 300., 360., 240.),
+            content_mask: ContentMask {
+                bounds: area(0., 0., 3840., 2160.),
+            },
+            ..Default::default()
+        };
+        let regions = backdrop.blur_regions(frame).expect("it shows");
+        let read = regions.frame.map(|at| ScaledPixels(at.0 as f32));
+        assert!(backdrop.bounds.is_contained_within(&read));
+        assert!(read.is_contained_within(&backdrop.bounds.dilate(ScaledPixels(24.))));
+        assert!(regions.down.size.width.0 <= 360 / 4 + 4);
+
+        // Clipped, it still reads as far as the blur reaches, but only down its columns.
+        let clipped = Backdrop {
+            content_mask: ContentMask {
+                bounds: area(500., 400., 8., 8.),
+            },
+            ..backdrop
+        };
+        let regions = clipped.blur_regions(frame).expect("it shows");
+        assert!(regions.down.size.height.0 <= 8);
+        assert!(regions.across.size.width.0 <= 12, "{regions:?}");
+        assert!(regions.across.size.height.0 >= 36);
+        assert!(regions.quarter.size.width.0 >= 36);
+
+        for hidden in [
+            Backdrop {
+                opacity: 0.,
+                ..backdrop
+            },
+            Backdrop {
+                bounds: area(-360., 0., 360., 240.),
+                ..backdrop
+            },
+            Backdrop {
+                content_mask: ContentMask {
+                    bounds: area(0., 0., 400., 2160.),
+                },
+                ..backdrop
+            },
+        ] {
+            assert_eq!(hidden.blur_regions(frame), None);
+        }
     }
 }

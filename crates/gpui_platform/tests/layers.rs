@@ -1,11 +1,11 @@
-//! What this fork's renderers draw beside Zed's: layers, water and shrunk images.
+//! What this fork's renderers draw beside Zed's: backdrops, layers, water and shrunk images.
 //! The helpers are those of `renderer.rs`.
 
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    BorderStyle, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla, PaintLayer,
+    Backdrop, BorderStyle, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla, PaintLayer,
     PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, ScaledPixels, Scene, Size,
 };
 
@@ -271,6 +271,98 @@ fn draws_a_layer_shadow_under_it() -> Result<()> {
     assert_pixel(&image, 30, 16, BLACK);
     assert_pixel(&image, 44, 16, WHITE);
     Ok(())
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "Metal draws no backdrops yet")]
+fn a_backdrop_blurs_all_it_shows_and_nothing_else() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let (width, height) = (203, 121);
+    let mut draw = |color: Hsla, backdrop: Backdrop| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 203.0, 121.0, color));
+        scene.insert_primitive(backdrop);
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(width, height))
+    };
+    let whole = area(0.0, 0.0, 203.0, 121.0);
+    for (bounds, clip) in [
+        (area(60.0, 40.0, 50.0, 30.0), whole),
+        (area(61.25, 40.5, 47.5, 31.25), whole),
+        (area(0.0, 0.0, 40.0, 121.0), whole),
+        (area(-30.0, -20.0, 80.0, 50.0), whole),
+        (area(170.0, 100.0, 90.0, 90.0), whole),
+        (area(100.0, 60.0, 2.0, 2.0), whole),
+        (area(20.0, 20.0, 160.0, 80.0), area(90.0, 50.0, 7.0, 5.0)),
+        (
+            area(-40.0, -40.0, 300.0, 300.0),
+            area(196.0, 0.0, 30.0, 9.0),
+        ),
+    ] {
+        for blur in [1.0, 24.0, 90.0] {
+            // Leaves blue wherever the blur works, which red must not mix with.
+            draw(gpui::blue(), backdrop(whole, whole, 24.0))?;
+            let image = draw(gpui::red(), backdrop(bounds, clip, blur))?;
+            let mixed = image
+                .pixels()
+                .iter()
+                .find(|pixel| **pixel != [0, 0, 255, 255]);
+            assert_eq!(mixed, None, "{bounds:?} in {clip:?}, blurred by {blur}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "Metal draws no backdrops yet")]
+fn a_backdrop_looks_the_same_clipped() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut draw = |clip| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 160.0, 120.0, gpui::white()));
+        for stripe in 0..16 {
+            let x = stripe as f32 * 10.0;
+            scene.insert_primitive(solid_quad(x, x / 2.0, 5.0, 60.0, gpui::blue()));
+            scene.insert_primitive(solid_quad(0.0, x * 0.7, 160.0, 3.0, gpui::red()));
+        }
+        scene.insert_primitive(backdrop(area(20.0, 10.0, 120.0, 90.0), clip, 12.0));
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(160, 120))
+    };
+    let whole = draw(area(0.0, 0.0, 160.0, 120.0))?;
+    let clipped = draw(area(70.0, 45.0, 21.0, 13.0))?;
+    for y in 45..58 {
+        for x in 70..91 {
+            let expected = rgba_pixel(&whole, x, y);
+            assert_eq!(rgba_pixel(&clipped, x, y), expected, "at ({x}, {y})");
+        }
+    }
+    Ok(())
+}
+
+fn area(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+    Bounds {
+        origin: Point {
+            x: x.into(),
+            y: y.into(),
+        },
+        size: Size {
+            width: width.into(),
+            height: height.into(),
+        },
+    }
+}
+
+fn backdrop(bounds: Bounds<ScaledPixels>, clip: Bounds<ScaledPixels>, blur: f32) -> Backdrop {
+    Backdrop {
+        order: 0,
+        blur,
+        saturation: 1.0,
+        opacity: 1.0,
+        bounds,
+        content_mask: ContentMask { bounds: clip },
+        corner_radii: Corners::default(),
+    }
 }
 
 fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
