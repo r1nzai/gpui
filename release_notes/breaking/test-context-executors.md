@@ -32,5 +32,5 @@ let peer = gpui::TestAppContext::builder()
     .build();
 ```
 
-`run_test` and `run_test_once` pass `Arc<gpui_scheduler::TestScheduler>`
-directly to the test function.
+`run_test` and `run_test_once` pass a
+[`gpui_scheduler::TestRuntime`](#test-runtime) to the test function.

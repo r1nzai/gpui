@@ -1,6 +1,6 @@
 # What this fork changes
 
-This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1nzai](https://github.com/r1nzai), made for [Zen](https://github.com/r1nzai/Zen). It follows Zed's `main`: the last commit merged is [`3a887c8b`](https://github.com/zed-industries/gpui/commit/3a887c8b1ecff68d0783a5383626f877ffda44fb), of 22 December 2026, and `git diff 3a887c8b` shows each change. Every changed source file says so at its top. It is licensed under Apache-2.0, as GPUI is.
+This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1nzai](https://github.com/r1nzai), made for [Zen](https://github.com/r1nzai/Zen). It follows Zed's `main`: the last commit merged is [`c267f389`](https://github.com/zed-industries/gpui/commit/c267f389bcaee615f712d2dfcd9c6154471852d7), of 23 December 2026, and `git diff c267f389` shows each change. Every changed source file says so at its top. It is licensed under Apache-2.0, as GPUI is.
 
 ## Painting
 
