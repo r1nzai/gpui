@@ -3,8 +3,11 @@ use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
     Style, Window,
     element::PathHash,
-    size,
-    util::{round_stroke_to_device_pixel, round_to_device_pixel, snap_position, to_layout_unit},
+    point, size,
+    util::{
+        round_stroke_to_device_pixel, round_to_device_pixel, snap_far, snap_position,
+        to_layout_unit,
+    },
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
@@ -751,7 +754,10 @@ impl TaffyLayoutEngine {
         let outer_far = outer_origin + Point::from(layout_size);
         let snapped_bounds = Bounds::from_corners(
             outer_origin.map(snap_position),
-            outer_far.map(snap_position),
+            point(
+                snap_far(outer_origin.x, outer_far.x),
+                snap_far(outer_origin.y, outer_far.y),
+            ),
         );
         let layout = AbsoluteLayout {
             bounds: (snapped_bounds / scale_factor).map(Pixels),

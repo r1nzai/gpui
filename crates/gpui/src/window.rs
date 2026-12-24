@@ -114,7 +114,7 @@ use self::a11y::A11y;
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
     ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero_f64,
-    round_stroke_to_device_pixel, round_to_device_pixel, snap_position,
+    round_stroke_to_device_pixel, round_to_device_pixel, snap_far, snap_position,
 };
 pub use prompts::*;
 pub use tab_stop::{RovingGroup, RovingStep};
@@ -3904,8 +3904,14 @@ impl Window {
         let scale_factor = self.scale_factor();
         let left = snap_position(bounds.left().0 * scale_factor);
         let top = snap_position(bounds.top().0 * scale_factor);
-        let right = snap_position(bounds.right().0 * scale_factor).max(left);
-        let bottom = snap_position(bounds.bottom().0 * scale_factor).max(top);
+        let right = snap_far(
+            bounds.left().0 * scale_factor,
+            bounds.right().0 * scale_factor,
+        );
+        let bottom = snap_far(
+            bounds.top().0 * scale_factor,
+            bounds.bottom().0 * scale_factor,
+        );
         Bounds::from_corners(
             point(ScaledPixels(left), ScaledPixels(top)),
             point(ScaledPixels(right), ScaledPixels(bottom)),
@@ -3948,8 +3954,18 @@ impl Window {
     }
 
     #[inline]
-    fn snap_border_widths(&self, edges: Edges<Pixels>) -> Edges<ScaledPixels> {
+    pub(crate) fn snap_border_widths(&self, edges: Edges<Pixels>) -> Edges<ScaledPixels> {
         edges.map(|e| self.snap_stroke(*e))
+    }
+
+    /// `bounds`, already snapped, moved in by `by` on each side, or out where it's negative: as
+    /// thick as a border that wide would be.
+    fn snap_inset(&self, bounds: Bounds<ScaledPixels>, by: Edges<Pixels>) -> Bounds<ScaledPixels> {
+        let by = by.map(|v| ScaledPixels(self.snap_stroke(v.abs()).0.copysign(v.0)));
+        Bounds::from_corners(
+            bounds.origin + point(by.left, by.top),
+            bounds.bottom_right() - point(by.right, by.bottom),
+        )
     }
 
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
@@ -5604,14 +5620,27 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        let element_bounds = self.cover_bounds(bounds);
+        let element_bounds = self.snap_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         // The first is on top, as in CSS.
         for shadow in shadows.iter().rev() {
             if !shadow.inset {
                 continue;
             }
-            let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
+            let (offset, spread) = (shadow.offset, shadow.spread_radius);
+            let hole = if (bounds + offset).dilate(-spread).is_empty() {
+                Bounds::new(element_bounds.origin, Size::default())
+            } else {
+                self.snap_inset(
+                    element_bounds,
+                    Edges {
+                        top: spread + offset.y,
+                        right: spread - offset.x,
+                        bottom: spread - offset.y,
+                        left: spread + offset.x,
+                    },
+                )
+            };
             // Clamp at zero so a large spread can't produce negative radii, which would
             // break the SDF in the shader.
             let zero = Pixels::ZERO;
@@ -5628,7 +5657,7 @@ impl Window {
                 content_mask,
                 corner_radii: element_corner_radii,
                 color: shadow.color.opacity(opacity),
-                shape_bounds: self.cover_bounds(hole),
+                shape_bounds: hole,
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 element_bounds: element_bounds,
                 inset: true.into(),
@@ -12712,6 +12741,63 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_a_thin_inset_shadow_is_as_thick_as_a_border(cx: &mut TestAppContext) {
+        test_paint_at(cx, &[0.8, 0.9, 1., 1.25, 1.5, 2.], |window| {
+            let scale = window.scale_factor();
+            let line = window.snap_stroke(px(1.)).0;
+            for start in [30., 30.25, 31., 32.7] {
+                let bounds = Bounds::new(point(px(start), px(start)), size(px(20.), px(20.)));
+                let ring = crate::BoxShadow::new(px(0.), px(0.), crate::red())
+                    .spread_radius(px(1.))
+                    .inset();
+                let highlight = crate::BoxShadow::new(px(0.), px(1.), crate::red()).inset();
+                window.clear_painted_scene();
+                window.paint_inset_shadows(bounds, Default::default(), &[highlight, ring]);
+                let shadows = window.flatten_painted_scene().shadows.clone();
+                let [ring, highlight] = shadows.as_slice() else {
+                    panic!("two shadows")
+                };
+                let inside = |shadow: &crate::Shadow| {
+                    let (hole, element) = (shadow.shape_bounds, shadow.element_bounds);
+                    [
+                        (hole.top() - element.top()).0,
+                        (element.right() - hole.right()).0,
+                        (element.bottom() - hole.bottom()).0,
+                        (hole.left() - element.left()).0,
+                    ]
+                };
+                assert_eq!(inside(ring), [line; 4], "scale={scale}, start={start}");
+                assert_eq!(
+                    inside(highlight),
+                    [line, 0., -line, 0.],
+                    "scale={scale}, start={start}"
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_a_thin_line_shows_wherever_it_is(cx: &mut TestAppContext) {
+        test_paint_at(cx, &[0.8, 0.9, 1., 1.25, 1.5, 2.], |window| {
+            for step in 0..40 {
+                window.clear_painted_scene();
+                let at = point(px(30.), px(30. + step as f32 * 0.1));
+                window.paint_quad(crate::fill(
+                    Bounds::new(at, size(px(20.), px(1.))),
+                    crate::red(),
+                ));
+                let quads = &window.flatten_painted_scene().quads;
+                assert_eq!(quads.len(), 1);
+                assert!(
+                    quads[0].bounds.size.height.0 >= 1.,
+                    "scale={}, at={at:?}",
+                    window.scale_factor()
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
     fn test_clamped_quad_radii_fit_snapped_bounds(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             window.clear_painted_scene();
@@ -12789,8 +12875,16 @@ mod tests {
     }
 
     fn test_paint_at_scales(cx: &mut TestAppContext, paint: impl Fn(&mut Window) + 'static) {
+        test_paint_at(cx, &[1., 1.25, 1.5, 2., 3.], paint);
+    }
+
+    fn test_paint_at(
+        cx: &mut TestAppContext,
+        scales: &[f32],
+        paint: impl Fn(&mut Window) + 'static,
+    ) {
         let window = cx.add_window(move |_, _| PaintTestView(Rc::new(paint)));
-        for scale in [1., 1.25, 1.5, 2., 3.] {
+        for &scale in scales {
             cx.platform()
                 .expect_window(window.into())
                 .simulate_scale_factor_change(scale);

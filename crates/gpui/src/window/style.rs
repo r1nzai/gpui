@@ -157,9 +157,11 @@ impl Style {
             && background_color.is_some_and(|color| !color.is_transparent());
 
         // As in CSS, inset shadows fall inside the border, on the padding box.
+        let scale_factor = window.scale_factor();
+        let drawn = (window.snap_border_widths(border_widths)).map(|w| Pixels(w.0 / scale_factor));
         let padding_box = Bounds::from_corners(
-            bounds.origin + point(border_widths.left, border_widths.top),
-            bounds.bottom_right() - point(border_widths.right, border_widths.bottom),
+            bounds.origin + point(drawn.left, drawn.top),
+            bounds.bottom_right() - point(drawn.right, drawn.bottom),
         );
         let inner_radius =
             |radius: Pixels, a: Pixels, b: Pixels| (radius - a.max(b)).max(Pixels::ZERO);

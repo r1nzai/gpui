@@ -11,6 +11,7 @@ This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1
 - Backgrounds clipped to text or to the border (`background_clip`), text shadows, and drop shadows that follow a layer's shape.
 - Shadows as CSS draws them: only outside the element, inset ones on the padding box, and blurred exactly, so a glow is as even at the corners as along the sides.
 - Borders painted under an element's children.
+- A line or an inset edge thinner than a device pixel, as at a zoom of 80%, is drawn one pixel thick, never dropped.
 - View transitions: a still picture of the window with the new page drawn under it.
 
 ## Text
