@@ -1169,27 +1169,16 @@ struct ShadowVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
     @location(1) @interpolate(flat) shadow_id: u32,
-    @location(2) @interpolate(flat) blur_shape: vec4<f32>,
-    @location(3) @interpolate(flat) blur_r1: vec4<f32>,
-    @location(4) @interpolate(flat) blur_exponent: vec4<f32>,
-    @location(5) @interpolate(flat) blur_scale: vec4<f32>,
     // What the fragment stage needs of the instance, so that it doesn't read the
     // instance again for every pixel: where instances travel in a texture, that is a
     // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
-    @location(6) @interpolate(flat) bounds: vec4<f32>,
-    @location(7) @interpolate(flat) corner_radii: vec4<f32>,
-    @location(8) @interpolate(flat) shape_bounds: vec4<f32>,
-    @location(9) @interpolate(flat) shape_corner_radii: vec4<f32>,
+    @location(2) @interpolate(flat) bounds: vec4<f32>,
+    @location(3) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(4) @interpolate(flat) shape_bounds: vec4<f32>,
+    @location(5) @interpolate(flat) shape_corner_radii: vec4<f32>,
     // The blur radius, and whether the shadow is inset.
-    @location(10) @interpolate(flat) blur_radius_and_inset: vec2<f32>,
-    @location(11) @interpolate(flat) element_bounds: vec4<f32>,
-}
-
-struct PreparedBlurredRoundedRect {
-    shape: vec4<f32>,
-    r1: vec4<f32>,
-    exponent: vec4<f32>,
-    scale: vec4<f32>,
+    @location(6) @interpolate(flat) blur_radius_and_inset: vec2<f32>,
+    @location(7) @interpolate(flat) element_bounds: vec4<f32>,
 }
 
 fn erf7(input: f32) -> f32 {
@@ -1199,54 +1188,50 @@ fn erf7(input: f32) -> f32 {
     return y / sqrt(1.0 + y * y);
 }
 
-// Raph Levien's blurred rounded rectangle approximation, whose blur s is sigma * sqrt(2):
-// https://raphlinus.github.io/graphics/2020/04/21/blurred-rounded-rects.html
-fn prepare_blurred_rounded_rect(size: vec2<f32>, corner_radii: Corners, sigma: f32) -> PreparedBlurredRoundedRect {
-    let s = max(sigma * sqrt(2.0), 1e-6);
-    let s_inv = 1.0 / s;
-    let min_edge = min(size.x, size.y);
-    let r_max = 0.5 * min_edge;
-    let radii = vec4<f32>(corner_radii.top_left, corner_radii.top_right,
-                          corner_radii.bottom_right, corner_radii.bottom_left);
-    let r0 = min(sqrt(radii * radii + 1.15 * 1.15 * s * s), vec4<f32>(r_max));
-    let r1 = min(sqrt(radii * radii + 4.0 * s * s), vec4<f32>(r_max));
+// A rounded rectangle blurred by a gaussian of `sigma`, `point` away from its center: the blur of
+// the square-cornered one, which has a closed form, less what each corner's rounding cuts off.
+// That is integrated along the corner's arc, by Gauss and Legendre's 8 points.
+fn blurred_rounded_rect(p: vec2<f32>, size: vec2<f32>, corner_radii: Corners, sigma: f32) -> f32 {
+    var gauss = array<vec2<f32>, 4>(
+        vec2<f32>(0.18343464, 0.36268378), vec2<f32>(0.52553241, 0.31370665),
+        vec2<f32>(0.79666648, 0.22238103), vec2<f32>(0.96028986, 0.10122854),
+    );
+    var sides = array<vec2<f32>, 4>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    let k = 1.0 / (sigma * sqrt(2.0));
+    let reach = 3.0 * sigma;
+    let half_size = size / 2.0;
+    var alpha = 0.25 * (erf7((p.x + half_size.x) * k) - erf7((p.x - half_size.x) * k))
+                     * (erf7((p.y + half_size.y) * k) - erf7((p.y - half_size.y) * k));
+    var radii = min(corners_to_vec4(corner_radii), vec4<f32>(min(half_size.x, half_size.y)));
 
-    let half_extent = 0.5 * s_inv * size;
-    let delta = 1.25 * s * (exp(-half_extent.x * half_extent.x) - exp(-half_extent.y * half_extent.y));
-    let adjusted_size = vec2<f32>(size.x + min(delta, 0.0), size.y - max(delta, 0.0));
-    let peak = s_inv * 0.5 * (max(adjusted_size.x, adjusted_size.y) - 0.5 * radii);
-
-    var output: PreparedBlurredRoundedRect;
-    output.shape = vec4<f32>(0.5 * adjusted_size, s_inv, min_edge);
-    output.r1 = r1;
-    output.exponent = 2.0 * r1 / r0;
-    output.scale = 0.5 * vec4<f32>(erf7(peak.x), erf7(peak.y), erf7(peak.z), erf7(peak.w));
-    return output;
-}
-
-fn pick_corner(center_to_point: vec2<f32>, values: vec4<f32>) -> f32 {
-    return pick_corner_radius(center_to_point, Corners(values.x, values.y, values.z, values.w));
-}
-
-fn blurred_rounded_rect(center_to_point: vec2<f32>, prepared: PreparedBlurredRoundedRect) -> f32 {
-    let r1 = pick_corner(center_to_point, prepared.r1);
-    let exponent = pick_corner(center_to_point, prepared.exponent);
-    let scale = pick_corner(center_to_point, prepared.scale);
-    let s_inv = prepared.shape.z;
-    let min_edge = prepared.shape.w;
-
-    let p0 = abs(center_to_point) - (prepared.shape.xy - r1);
-    let p1 = max(p0, vec2<f32>(0.0));
-    var d_pos: f32;
-    if (p1.x > 0.0 && p1.y > 0.0) {
-        d_pos = pow(pow(p1.x, exponent) + pow(p1.y, exponent), 1.0 / exponent);
-    } else {
-        d_pos = p1.x + p1.y;
+    for (var corner = 0u; corner < 4u; corner++) {
+        let r = radii[corner];
+        // From the arc's center, outward.
+        let q = p * sides[corner] - (half_size - r);
+        if (r <= 0.0 || min(q.x, q.y) <= -reach || max(q.x, q.y) >= r + reach) {
+            continue;
+        }
+        // Across the arc where it's flatter, the slice at each angle hardly changes.
+        let along = min(q.x, q.y);
+        let across = max(q.x, q.y);
+        let start = asin(clamp((along - reach) / r, 0.0, 1.0));
+        let end = asin(clamp((along + reach) / r, 0.0, 1.0));
+        let middle = (start + end) / 2.0;
+        let extent = (end - start) / 2.0;
+        let square = erf7((r - across) * k);
+        var cut = 0.0;
+        for (var i = 0u; i < 8u; i++) {
+            let node = gauss[i / 2u];
+            let angle = middle + select(-node.x, node.x, (i & 1u) != 0u) * extent;
+            let arc = r * cos(angle);
+            let away = (along - r * sin(angle)) * k;
+            cut += node.y * exp(-away * away) * (square - erf7((arc - across) * k)) * arc;
+        }
+        alpha -= 0.5 * cut * extent * k / sqrt(M_PI_F);
     }
-
-    let d_neg = min(max(p0.x, p0.y), 0.0);
-    let d = d_pos + d_neg - r1;
-    return scale * (erf7(s_inv * (min_edge + d)) - erf7(s_inv * d));
+    return saturate(alpha);
 }
 
 @vertex
@@ -1259,12 +1244,6 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     out.position = to_device_position_impl(clipped.position);
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
-    let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
-                                            shadow.blur_radius);
-    out.blur_shape = blur.shape;
-    out.blur_r1 = blur.r1;
-    out.blur_exponent = blur.exponent;
-    out.blur_scale = blur.scale;
     out.bounds = vec4<f32>(shadow.bounds.origin, shadow.bounds.size);
     out.corner_radii = corners_to_vec4(shadow.corner_radii);
     out.shape_bounds = vec4<f32>(shadow.shape_bounds.origin, shadow.shape_bounds.size);
@@ -1291,9 +1270,8 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         alpha = saturate(0.5 - distance);
     } else {
         let center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.0;
-        let blur = PreparedBlurredRoundedRect(input.blur_shape, input.blur_r1,
-                                              input.blur_exponent, input.blur_scale);
-        alpha = blurred_rounded_rect(input.position.xy - center, blur);
+        alpha = blurred_rounded_rect(input.position.xy - center, shadow.shape_bounds.size,
+                                     shadow.shape_corner_radii, shadow.blur_radius);
     }
 
     if (shadow.inset != 0u) {

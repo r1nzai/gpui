@@ -3,8 +3,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, LayerComposite, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, BACKDROP_SCALE, BackdropBlurRegions, Bounds, DevicePixels, GpuSpecs,
+    LayerComposite, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size,
+    get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -90,9 +91,6 @@ struct BlurPass {
     bounds_min: [f32; 2],
     bounds_max: [f32; 2],
 }
-
-/// Backdrops are blurred at a quarter of the frame's resolution.
-const BACKDROP_SCALE: f32 = 4.;
 
 /// Blur passes written per backdrop: a copy (used for each downsample), across, down.
 const BLUR_PASSES_PER_BACKDROP: u32 = 3;
@@ -1618,7 +1616,7 @@ impl WgpuRendererCore {
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-        queries: Option<&mut (dyn FrameQueries + 'static)>,
+        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0,
@@ -1678,8 +1676,8 @@ impl WgpuRendererCore {
                 ..still
             });
         }
-        self.prepare_layers(scene, size)
-            .and_then(|()| self.record_frame(scene, target_view, size, clear_color, queries))
+        self.prepare_layers(scene, size, &mut queries)
+            .and_then(|()| self.record_frame(scene, target_view, size, clear_color, &mut queries))
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -1687,7 +1685,12 @@ impl WgpuRendererCore {
     }
 
     /// Draws each layer in `scene`, those inside it first, into textures of its own.
-    fn prepare_layers(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+    fn prepare_layers(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<()> {
         let frame = Bounds::new(
             gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
             gpui::size(
@@ -1702,15 +1705,15 @@ impl WgpuRendererCore {
             {
                 continue;
             }
-            self.prepare_layers(&layer.content, size)?;
+            self.prepare_layers(&layer.content, size, queries)?;
             if let Some(mask) = &layer.mask {
-                self.prepare_layers(mask, size)?;
+                self.prepare_layers(mask, size, queries)?;
             }
             let region = layer.bounds.intersect(&frame);
             if region.size.width.0 < 1. || region.size.height.0 < 1. {
                 continue;
             }
-            let content = self.draw_offscreen(&layer.content, region, size)?;
+            let content = self.draw_offscreen(&layer.content, region, size, queries)?;
             if layer.water.is_some() {
                 self.still_layer = Some(StillLayer {
                     content: layer.content.clone(),
@@ -1719,11 +1722,11 @@ impl WgpuRendererCore {
                 });
             }
             let mask = match &layer.mask {
-                Some(mask) => Some(self.draw_offscreen(mask, region, size)?),
+                Some(mask) => Some(self.draw_offscreen(mask, region, size, queries)?),
                 None => None,
             };
             let shadow = match layer.shadow {
-                Some(shadow) => Some(self.blur_offscreen(content, shadow.blur)?),
+                Some(shadow) => Some(self.blur_offscreen(content, shadow.blur, queries)?),
                 None => None,
             };
             self.layer_textures.insert(
@@ -1745,6 +1748,7 @@ impl WgpuRendererCore {
         scene: &Scene,
         region: Bounds<ScaledPixels>,
         size: Size<DevicePixels>,
+        queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<usize> {
         let (width, height) = (size.width.0 as u32, size.height.0 as u32);
         if self
@@ -1760,7 +1764,13 @@ impl WgpuRendererCore {
             .as_ref()
             .context("layer scratch missing")?;
         let (scratch_texture, scratch_view) = (scratch.texture.clone(), scratch.view.clone());
-        self.record_frame(scene, &scratch_view, size, wgpu::Color::TRANSPARENT, None)?;
+        self.record_frame(
+            scene,
+            &scratch_view,
+            size,
+            wgpu::Color::TRANSPARENT,
+            queries,
+        )?;
 
         let left = region.origin.x.0 as u32;
         let top = region.origin.y.0 as u32;
@@ -1798,7 +1808,12 @@ impl WgpuRendererCore {
     }
 
     /// Blurs pooled texture `source` by `sigma` into another, for a layer's shadow.
-    fn blur_offscreen(&mut self, source: usize, sigma: f32) -> Result<usize> {
+    fn blur_offscreen(
+        &mut self,
+        source: usize,
+        sigma: f32,
+        queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<usize> {
         let (width, height) = {
             let source = &self.layer_pool[source].0;
             (source.width, source.height)
@@ -1820,8 +1835,24 @@ impl WgpuRendererCore {
                     label: Some("layer_blur_encoder"),
                 });
         let view = |index: usize| &self.layer_pool[index].0.view;
-        self.fullscreen_pass(&mut encoder, view(source), view(across), &passes, 0);
-        self.fullscreen_pass(&mut encoder, view(across), view(down), &passes, 1);
+        self.fullscreen_pass(
+            &mut encoder,
+            view(source),
+            view(across),
+            &passes,
+            0,
+            None,
+            queries,
+        );
+        self.fullscreen_pass(
+            &mut encoder,
+            view(across),
+            view(down),
+            &passes,
+            1,
+            None,
+            queries,
+        );
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
@@ -1933,7 +1964,7 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+        queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         let mut instance_offset = 0;
         let instance_bindings = self
@@ -2062,7 +2093,7 @@ impl WgpuRendererCore {
                 depth_view,
                 Some(clear_color),
                 depth_store,
-                &mut queries,
+                queries,
             );
             draw_opaque_quads(0..segment_ends[0], &mut pass);
 
@@ -2085,6 +2116,9 @@ impl WgpuRendererCore {
                 {
                     // Each backdrop blurs the frame as it stands, earlier backdrops included.
                     for backdrop in range.clone() {
+                        let Some(regions) = scene.backdrops[backdrop].blur_regions(size) else {
+                            continue;
+                        };
                         if let Some(queries) = queries.as_deref_mut() {
                             queries.pass_ending(&mut pass);
                         }
@@ -2094,6 +2128,8 @@ impl WgpuRendererCore {
                             views,
                             blur_passes,
                             backdrop as u32 * BLUR_PASSES_PER_BACKDROP,
+                            regions,
+                            queries,
                         );
                         pass = self.begin_main_pass(
                             &mut encoder,
@@ -2101,7 +2137,7 @@ impl WgpuRendererCore {
                             depth_view,
                             None,
                             depth_store,
-                            &mut queries,
+                            queries,
                         );
                         pass.set_viewport(
                             0.0,
@@ -2219,7 +2255,15 @@ impl WgpuRendererCore {
         }
 
         if let (Some(views), Some(blur_passes)) = (&backdrop_views, &blur_passes) {
-            self.fullscreen_pass(&mut encoder, &views.frame, frame_view, blur_passes, 0);
+            self.fullscreen_pass(
+                &mut encoder,
+                &views.frame,
+                frame_view,
+                blur_passes,
+                0,
+                None,
+                queries,
+            );
         }
 
         self.resources()
@@ -2281,14 +2325,49 @@ impl WgpuRendererCore {
         views: &BackdropViews,
         passes: &InstanceBinding,
         first_pass: u32,
+        regions: BackdropBlurRegions,
+        queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) {
         let (copy, across, down) = (first_pass, first_pass + 1, first_pass + 2);
-        self.fullscreen_pass(encoder, &views.frame, &views.half, passes, copy);
-        self.fullscreen_pass(encoder, &views.half, &views.quarter, passes, copy);
-        self.fullscreen_pass(encoder, &views.quarter, &views.scratch, passes, across);
-        self.fullscreen_pass(encoder, &views.scratch, &views.quarter, passes, down);
+        self.fullscreen_pass(
+            encoder,
+            &views.frame,
+            &views.half,
+            passes,
+            copy,
+            Some(regions.half),
+            queries,
+        );
+        self.fullscreen_pass(
+            encoder,
+            &views.half,
+            &views.quarter,
+            passes,
+            copy,
+            Some(regions.quarter),
+            queries,
+        );
+        self.fullscreen_pass(
+            encoder,
+            &views.quarter,
+            &views.scratch,
+            passes,
+            across,
+            Some(regions.across),
+            queries,
+        );
+        self.fullscreen_pass(
+            encoder,
+            &views.scratch,
+            &views.quarter,
+            passes,
+            down,
+            Some(regions.down),
+            queries,
+        );
     }
 
+    /// Runs a blur pass over the whole target, or only `region` of it.
     fn fullscreen_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2296,10 +2375,15 @@ impl WgpuRendererCore {
         target: &wgpu::TextureView,
         passes: &InstanceBinding,
         index: u32,
+        region: Option<Bounds<DevicePixels>>,
+        queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) {
         let texture = self.create_texture_bind_group("blur_source_bind_group", source);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("blur_pass"),
+            timestamp_writes: queries
+                .as_deref_mut()
+                .and_then(|queries| queries.timestamp_writes()),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
@@ -2311,12 +2395,26 @@ impl WgpuRendererCore {
             })],
             ..Default::default()
         });
+        if let Some(queries) = queries.as_deref_mut() {
+            queries.pass_began(&mut pass);
+        }
+        if let Some(region) = region {
+            pass.set_scissor_rect(
+                region.origin.x.0 as u32,
+                region.origin.y.0 as u32,
+                region.size.width.0 as u32,
+                region.size.height.0 as u32,
+            );
+        }
         pass.set_pipeline(&self.resources().pipelines.blur);
         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
         pass.set_bind_group(1, &passes.bind_group, &[]);
         pass.set_bind_group(2, &texture, &[]);
         let instance = passes.first_instance + index;
         pass.draw(0..4, instance..instance + 1);
+        if let Some(queries) = queries.as_deref_mut() {
+            queries.pass_ending(&mut pass);
+        }
     }
 
     fn draw_backdrops(

@@ -12,10 +12,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, Backdrop, Bounds, DevicePixels, GpuSpecs, LayerComposite, MonochromeSprite,
-    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline,
-    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, BACKDROP_SCALE, Backdrop, BackdropBlurRegions, Bounds, DevicePixels, GpuSpecs,
+    LayerComposite, MonochromeSprite, PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile,
+    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
+    SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -75,9 +75,6 @@ use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shade
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
-
-/// Backdrops are blurred at a quarter of the frame's resolution.
-const BACKDROP_SCALE: f32 = 4.;
 
 /// Blur passes written per backdrop: a copy (used for each downsample), across, down.
 const BLUR_PASSES_PER_BACKDROP: u32 = 3;
@@ -237,6 +234,8 @@ struct DirectXRenderPipelines {
 
 struct DirectXGlobalElements {
     rasterizer: ID3D11RasterizerState,
+    /// Draws only inside the scissor rectangle.
+    scissored_rasterizer: ID3D11RasterizerState,
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
@@ -917,8 +916,15 @@ impl D3D11Renderer {
                 PrimitiveBatch::Backdrops(range) => {
                     // Each backdrop blurs the frame as it stands, earlier backdrops included.
                     let depth = quad_depth(quad_cursor, depth_scale);
+                    let frame = gpui::size(
+                        DevicePixels(self.width as i32),
+                        DevicePixels(self.height as i32),
+                    );
                     for backdrop in range {
-                        self.blur_frame(backdrop as u32 * BLUR_PASSES_PER_BACKDROP)?;
+                        let Some(regions) = scene.backdrops[backdrop].blur_regions(frame) else {
+                            continue;
+                        };
+                        self.blur_frame(backdrop as u32 * BLUR_PASSES_PER_BACKDROP, regions)?;
                         self.set_viewport_depth_range(depth, depth)?;
                         self.draw_backdrop(backdrop)?;
                     }
@@ -1085,7 +1091,8 @@ impl D3D11Renderer {
     }
 
     /// Blurs what the frame holds so far into the quarter-size target, for backdrops to sample.
-    fn blur_frame(&self, first_pass: u32) -> Result<()> {
+    /// The targets hold what earlier blurs left outside `regions`, which this one doesn't read.
+    fn blur_frame(&self, first_pass: u32, regions: BackdropBlurRegions) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
         let targets = self
@@ -1099,17 +1106,38 @@ impl D3D11Renderer {
             .as_ref()
             .context("batch params buffer missing")?;
         let target = self.draw_target.as_ref().context("missing draw target")?;
-        unsafe { context.CopyResource(&targets.frame.texture, &target.texture) };
+        let frame = scissor_rect(regions.frame);
+        unsafe {
+            context.CopySubresourceRegion(
+                &targets.frame.texture,
+                0,
+                frame.left as u32,
+                frame.top as u32,
+                0,
+                &target.texture,
+                0,
+                Some(&D3D11_BOX {
+                    left: frame.left as u32,
+                    top: frame.top as u32,
+                    front: 0,
+                    right: frame.right as u32,
+                    bottom: frame.bottom as u32,
+                    back: 1,
+                }),
+            );
+            context.RSSetState(&self.globals.scissored_rasterizer);
+        }
         let (copy, across, down) = (first_pass, first_pass + 1, first_pass + 2);
-        for (source, target, pass) in [
-            (&targets.frame, &targets.half, copy),
-            (&targets.half, &targets.quarter, copy),
-            (&targets.quarter, &targets.scratch, across),
-            (&targets.scratch, &targets.quarter, down),
+        for (source, target, pass, region) in [
+            (&targets.frame, &targets.half, copy, regions.half),
+            (&targets.half, &targets.quarter, copy, regions.quarter),
+            (&targets.quarter, &targets.scratch, across, regions.across),
+            (&targets.scratch, &targets.quarter, down, regions.down),
         ] {
             unsafe {
                 context.OMSetRenderTargets(Some(slice::from_ref(&target.target)), None);
                 context.RSSetViewports(Some(slice::from_ref(&target.viewport)));
+                context.RSSetScissorRects(Some(&[scissor_rect(region)]));
             }
             self.pipelines.blur_pipeline.draw_range_with_texture(
                 context,
@@ -1126,6 +1154,7 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
             context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            context.RSSetState(&self.globals.rasterizer);
         }
         Ok(())
     }
@@ -1752,7 +1781,8 @@ impl DirectXGlobalElements {
         };
 
         Ok(Self {
-            rasterizer: create_rasterizer_state(device)?,
+            rasterizer: create_rasterizer_state(device, false)?,
+            scissored_rasterizer: create_rasterizer_state(device, true)?,
             global_params_buffer,
             batch_params_buffer,
             sampler,
@@ -2214,6 +2244,16 @@ fn create_backdrop_target(
     })
 }
 
+fn scissor_rect(region: Bounds<DevicePixels>) -> RECT {
+    let corner = region.bottom_right();
+    RECT {
+        left: region.origin.x.0,
+        top: region.origin.y.0,
+        right: corner.x.0,
+        bottom: corner.y.0,
+    }
+}
+
 #[inline]
 fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -> D3D11_VIEWPORT {
     let viewport = [D3D11_VIEWPORT {
@@ -2260,7 +2300,10 @@ fn create_depth_stencil_texture_and_view(
 }
 
 #[inline]
-fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
+fn create_rasterizer_state(
+    device: &ID3D11Device,
+    scissored: bool,
+) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -2269,7 +2312,7 @@ fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerStat
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissored.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };

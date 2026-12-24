@@ -319,11 +319,11 @@ pub use profiler::{
 };
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
 pub use scene::{
-    BACKDROP_BLUR_REACH, Backdrop, BackgroundClip, BorderStyle, ContentMask, DrawOrder, HitboxId,
-    LayerComposite, LayerShadow, LayerWater, MonochromeSprite, NativeViewId, PaddedBool32,
-    PaintLayer, PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SpriteMask, SubpixelSprite, Underline,
-    quad_depth, quad_depth_scale,
+    BACKDROP_BLUR_REACH, BACKDROP_SCALE, Backdrop, BackdropBlurRegions, BackgroundClip,
+    BorderStyle, ContentMask, DrawOrder, HitboxId, LayerComposite, LayerShadow, LayerWater,
+    MonochromeSprite, NativeViewId, PaddedBool32, PaintLayer, PaintNativeView, PaintSurface,
+    PaintedPath, PathPaint, PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow,
+    SpriteAnimationId, SpriteMask, SubpixelSprite, Underline, quad_depth, quad_depth_scale,
 };
 pub use shared_uri::SharedUri;
 pub use spring::{
