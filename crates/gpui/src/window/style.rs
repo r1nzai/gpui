@@ -1,8 +1,7 @@
 // Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 use crate::{
-    App, BackdropStyle, BackgroundClip, BorderStyle, Bounds, Corners, Edges, Fill, Hsla,
-    LayerEffects, LayerStyle, Pixels, Style, Window, color::BackgroundTag, point, quad, size,
-    transparent_black,
+    App, BackdropStyle, BackgroundClip, Bounds, Corners, Edges, Fill, Hsla, LayerEffects,
+    LayerStyle, Pixels, Style, Window, color::BackgroundTag, point, quad, size, transparent_black,
 };
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
@@ -80,7 +79,11 @@ impl Style {
 
         #[cfg(debug_assertions)]
         if self.debug || cx.has_global::<DebugBelow>() {
-            window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
+            window.paint_quad(crate::outline(
+                bounds,
+                crate::red(),
+                crate::BorderStyle::default(),
+            ));
         }
 
         let rem_size = window.rem_size();
