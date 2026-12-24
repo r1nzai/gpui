@@ -107,7 +107,7 @@ impl App {
         self.with_active_drag_hidden(|drag, cx| {
             let mut element = drag.view.clone().into_any_element();
             let offset = window.mouse_position() - drag.cursor_offset;
-            element.prepaint_as_root(offset, AvailableSpace::min_size(), window, cx);
+            element.prepaint_as_root(offset, AvailableSpace::max_size(), window, cx);
             element
         })
     }

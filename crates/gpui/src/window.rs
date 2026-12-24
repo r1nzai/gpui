@@ -1373,6 +1373,7 @@ pub struct Window {
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: NativeViewId,
+    backdrop_ground: Option<Hsla>,
     next_tooltip_id: TooltipId,
     tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
@@ -2571,6 +2572,7 @@ impl Window {
             next_hitbox_id: HitboxId::FIRST,
             native_views: Vec::new(),
             next_native_view_id: NativeViewId::FIRST,
+            backdrop_ground: None,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
@@ -4517,7 +4519,7 @@ impl Window {
         for tooltip_request in requests {
             let mut element = tooltip_request.tooltip.view.clone().into_any_element();
             let mouse_position = tooltip_request.tooltip.mouse_position * tooltip_request.zoom;
-            let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
+            let tooltip_size = element.layout_as_root(AvailableSpace::max_size(), self, cx);
 
             let mut tooltip_bounds =
                 Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
@@ -5507,6 +5509,16 @@ impl Window {
         self.rendered_frame.pop_effects();
     }
 
+    /// What every backdrop in this window is painted over, for a window that isn't opaque: a backdrop
+    /// blurs only what its own window painted, so where that is see-through the glass would be too,
+    /// with what's behind the window showing sharp. `None` (the default) paints nothing under them.
+    pub fn set_backdrop_ground(&mut self, ground: Option<Hsla>) {
+        if self.backdrop_ground != ground {
+            self.backdrop_ground = ground;
+            self.refresh();
+        }
+    }
+
     /// Blurs what has already been painted behind the given bounds, then saturates it, as CSS
     /// `backdrop-filter: blur() saturate()` does. Paint it before the element's background.
     ///
@@ -5522,6 +5534,9 @@ impl Window {
 
         if blur <= Pixels::ZERO {
             return;
+        }
+        if let Some(ground) = self.backdrop_ground {
+            self.paint_quad(fill(bounds, ground).corner_radii(corner_radii));
         }
         let scale_factor = self.scale_factor();
         self.rendered_frame.insert_primitive(Backdrop {
@@ -14476,6 +14491,44 @@ mod window_handle_root_tests {
                 .is_err()
         );
         assert!(handle.root(cx).is_err());
+    }
+
+    #[gpui::test]
+    fn a_backdrop_lies_on_its_windows_ground(cx: &mut TestAppContext) {
+        use crate::{IntoElement, Styled, VisualTestContext, div, px};
+
+        struct Glass;
+        impl Render for Glass {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(40.))
+                    .rounded(px(8.))
+                    .backdrop_blur(px(18.))
+                    .opacity(0.5)
+            }
+        }
+        let (_, mut cx) = cx.add_window_view(|_, _| Glass);
+        let under = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                assert_eq!(scene.backdrops.len(), 1);
+                let glass = &scene.backdrops[0];
+                // A rounded quad is painted in parts: its inside, then its corners.
+                let rounded = scene
+                    .quads
+                    .iter()
+                    .find(|quad| quad.corner_radii == glass.corner_radii)?;
+                assert_eq!(rounded.bounds, glass.bounds);
+                assert!(scene.quads.iter().all(|quad| quad.order <= glass.order));
+                Some(rounded.background)
+            })
+        };
+        assert_eq!(under(&mut cx), None);
+        cx.update(|window, _| window.set_backdrop_ground(Some(crate::blue())));
+        assert_eq!(under(&mut cx), Some(crate::blue().opacity(0.5).into()));
+        cx.update(|window, _| window.set_backdrop_ground(None));
+        assert_eq!(under(&mut cx), None);
     }
 
     #[gpui::test]

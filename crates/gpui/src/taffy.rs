@@ -1240,6 +1240,15 @@ impl AvailableSpace {
             height: Self::MinContent,
         }
     }
+
+    /// As wide and tall as the content wants to be: text breaks only where its style says to, or at
+    /// a width it's given.
+    pub const fn max_size() -> Size<Self> {
+        Size {
+            width: Self::MaxContent,
+            height: Self::MaxContent,
+        }
+    }
 }
 
 impl From<AvailableSpace> for TaffyAvailableSpace {

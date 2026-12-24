@@ -5,6 +5,7 @@ This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1
 ## Painting
 
 - Backdrop blur and saturation, as CSS's `backdrop-filter`.
+- `Window::set_backdrop_ground`: the color a window that isn't opaque lays under its backdrops, which see only what the window itself painted.
 - Layers: opacity, scale, translate, perspective tilt and masks for a whole subtree, and `paint_effects` for custom ones.
 - Radial gradients (`radial_gradient`), linear gradients with up to four stops (`linear_gradient_stops`) and dot grids (`dot_grid`), interpolated as CSS does.
 - Backgrounds clipped to text or to the border (`background_clip`), text shadows, and drop shadows that follow a layer's shape.
@@ -15,6 +16,7 @@ This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1
 ## Text
 
 - Letter-spacing.
+- Tooltips and drag previews are as wide as their text, not as its longest word.
 - Line boxes, baselines and widths laid out in CSS's 1/64px units, and glyphs placed as Chrome places them.
 - On Windows, glyph coverage corrected as Chrome's; COLRv1 emoji.
 - Grapheme and word boundaries.
