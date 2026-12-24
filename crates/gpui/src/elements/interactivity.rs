@@ -3400,7 +3400,14 @@ impl Interactivity {
                 let is_group_hovered = if let Some(group_hitbox_id) =
                     GroupHitboxes::get(&group_hover.group, window, cx)
                 {
-                    !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
+                    let hovered = group_hitbox_id.is_hovered(window);
+                    self.settle_hover(
+                        element_state.as_deref(),
+                        |state| &mut state.group,
+                        hovered,
+                        window,
+                    );
+                    !window.last_input_was_touch() && hovered
                 } else if let Some(element_state) = element_state.as_deref() {
                     !window.last_input_was_touch()
                         && element_state
@@ -3419,7 +3426,14 @@ impl Interactivity {
 
             if let Some(hover_style) = self.hover_style.as_ref() {
                 let is_hovered = if let Some(hitbox) = hitbox {
-                    !window.last_input_was_touch() && hitbox.is_hovered(window)
+                    let hovered = hitbox.is_hovered(window);
+                    self.settle_hover(
+                        element_state.as_deref(),
+                        |state| &mut state.element,
+                        hovered,
+                        window,
+                    );
+                    !window.last_input_was_touch() && hovered
                 } else if let Some(element_state) = element_state.as_deref() {
                     !window.last_input_was_touch()
                         && element_state
@@ -3492,6 +3506,24 @@ impl Interactivity {
         }
 
         style
+    }
+
+    /// The pointer can come or go unheard: while the element had no hover style, or as it moved
+    /// under the pointer. Layout goes by what was last heard, so with a transition it has to
+    /// agree with what's painted, or the transition starts over every frame.
+    fn settle_hover(
+        &self,
+        element_state: Option<&InteractiveElementState>,
+        part: impl Fn(&mut ElementHoverState) -> &mut bool,
+        hovered: bool,
+        window: &Window,
+    ) {
+        if self.transition.is_some()
+            && let Some(state) = element_state.and_then(|state| state.hover_state.as_ref())
+            && mem::replace(part(&mut state.borrow_mut()), hovered) != hovered
+        {
+            window.request_animation_frame();
+        }
     }
 
     pub(crate) fn write_a11y_info(&self, node: &mut accesskit::Node) {
@@ -4452,6 +4484,72 @@ mod tests {
                     ),
             )
         }
+    }
+
+    /// Two rows, the marked one with no hover style, as a menu marks the page one is on.
+    struct MarkedRowTestView {
+        marked: Rc<Cell<usize>>,
+    }
+
+    impl Render for MarkedRowTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .children([crate::red(), crate::green()].into_iter().enumerate().map(
+                    |(row, color)| {
+                        div()
+                            .id(row)
+                            .size(px(20.))
+                            .transition(Duration::from_millis(100), |t| t)
+                            .map(|this| match self.marked.get() == row {
+                                true => this.bg(color),
+                                false => this.hover(|style| style.bg(crate::black())),
+                            })
+                    },
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn a_transition_ends_once_a_hover_style_is_back(cx: &mut TestAppContext) {
+        let marked = Rc::new(Cell::new(1));
+        let window = cx.add_window({
+            let marked = marked.clone();
+            move |_, _| MarkedRowTestView { marked }
+        });
+        let window = AnyWindowHandle::from(window);
+        let go = |cx: &mut TestAppContext, y: f32, mark: Option<usize>| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_mouse_move(point(px(5.), px(y)), cx);
+                if let Some(row) = mark {
+                    marked.set(row);
+                    window.refresh();
+                }
+            })
+            .unwrap();
+            for _ in 0..12 {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_frame();
+            }
+        };
+        cx.run_frame();
+        go(cx, 5., None);
+        go(cx, 5., Some(0));
+        go(cx, 25., None);
+        go(cx, 25., Some(1));
+        let faint = cx
+            .update_window(window, |_, window, _| {
+                let quads = window.painted_quads();
+                quads.iter().find_map(|quad| {
+                    let color = quad.background.as_solid()?;
+                    (quad.bounds.origin.y.0 == 0.
+                        && quad.bounds.size.height.0 < 100.
+                        && color.a > 0.)
+                        .then_some(color)
+                })
+            })
+            .unwrap();
+        assert_eq!(faint, None, "the first row's mark has faded out");
     }
 
     #[gpui::test]
