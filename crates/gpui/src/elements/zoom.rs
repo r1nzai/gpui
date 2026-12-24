@@ -143,4 +143,82 @@ mod tests {
         );
         cx.update(|window, _| assert_eq!(window.zoom(), 1.));
     }
+
+    #[crate::test]
+    fn a_page_zoom_shows_the_whole_window_larger(cx: &mut TestAppContext) {
+        let heard = Heard::default();
+        let (_, mut cx) = cx.add_window_view({
+            let heard = heard.clone();
+            |_, _| Twice(heard)
+        });
+        let (room, scale, place) = cx.update(|window, _| {
+            (
+                window.viewport_size(),
+                window.scale_factor(),
+                window.bounds(),
+            )
+        });
+        cx.update(|window, cx| window.set_page_zoom(0.8, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            assert_eq!(window.viewport_size(), room.map(|v| v / 0.8));
+            assert_eq!(window.scale_factor(), scale * 0.8);
+            assert_eq!(window.bounds(), place, "it stays where it is on the screen");
+        });
+        // Shown from (16, 24), 16px a side; a listener hears its own units, as before.
+        for (x, y) in [(15., 25.), (17., 25.), (31., 39.), (33., 39.)] {
+            cx.simulate_click(point(px(x), px(y)), Modifiers::default());
+        }
+        let heard: Vec<_> = (heard.borrow().iter())
+            .map(|at| (at.x.0 * 100.).round() / 100.)
+            .collect();
+        assert_eq!(heard, [10.63, 19.38]);
+
+        cx.update(|window, cx| {
+            window.resize(room);
+            window.bounds_changed(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert_eq!(
+                window.viewport_size(),
+                room,
+                "a size asked for in its own units"
+            );
+            window.set_page_zoom(1., cx);
+            assert_eq!(window.viewport_size(), room.map(|v| v * 0.8));
+            assert_eq!(window.scale_factor(), scale);
+        });
+    }
+
+    #[crate::test]
+    fn a_view_that_observes_the_bounds_can_zoom_its_window(cx: &mut TestAppContext) {
+        struct Observer {
+            seen: Vec<crate::Size<crate::Pixels>>,
+            _bounds: crate::Subscription,
+        }
+        impl Render for Observer {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let (view, mut cx) = cx.add_window_view(|window, cx| Observer {
+            seen: Vec::new(),
+            _bounds: cx.observe_window_bounds(window, |this: &mut Observer, window, _| {
+                this.seen.push(window.viewport_size());
+            }),
+        });
+        let room = cx.update(|window, _| window.viewport_size());
+        view.update(&mut cx, |view, _| view.seen.clear());
+        cx.update(|window, cx| {
+            view.update(cx, |_, cx| {
+                window.set_page_zoom(0.8, cx);
+                assert_eq!(window.viewport_size(), room.map(|v| v / 0.8));
+            });
+        });
+        cx.run_until_parked();
+        view.update(&mut cx, |view, _| {
+            assert_eq!(view.seen, [room.map(|v| v / 0.8)]);
+        });
+    }
 }

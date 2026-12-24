@@ -5,16 +5,19 @@ This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1
 ## Painting
 
 - Backdrop blur and saturation, as CSS's `backdrop-filter`.
+- `Window::set_backdrop_ground`: the color a window that isn't opaque lays under its backdrops, which see only what the window itself painted.
 - Layers: opacity, scale, translate, perspective tilt and masks for a whole subtree, and `paint_effects` for custom ones.
 - Radial gradients (`radial_gradient`), linear gradients with up to four stops (`linear_gradient_stops`) and dot grids (`dot_grid`), interpolated as CSS does.
 - Backgrounds clipped to text or to the border (`background_clip`), text shadows, and drop shadows that follow a layer's shape.
 - Shadows as CSS draws them: only outside the element, inset ones on the padding box, and blurred exactly, so a glow is as even at the corners as along the sides.
 - Borders painted under an element's children.
+- A line or an inset edge thinner than a device pixel, as at a zoom of 80%, is drawn one pixel thick, never dropped.
 - View transitions: a still picture of the window with the new page drawn under it.
 
 ## Text
 
 - Letter-spacing.
+- Tooltips and drag previews are as wide as their text, not as its longest word.
 - Line boxes, baselines and widths laid out in CSS's 1/64px units, and glyphs placed as Chrome places them.
 - On Windows, glyph coverage corrected as Chrome's; COLRv1 emoji.
 - Grapheme and word boundaries.
@@ -27,6 +30,7 @@ This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1
 ## Layout and input
 
 - `zoomed()` and `Window::with_zoom`: a subtree laid out in its own units and drawn at another size, with its pointer events and text input to match.
+- `Window::set_page_zoom`: everything in a window shown larger or smaller, as a browser's page zoom.
 - Touch on Windows, including dragging and swipes that share a direction with scrolling.
 - Roving focus groups for arrow keys.
 - What the keyboard focuses is scrolled into view, as in a browser.

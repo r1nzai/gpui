@@ -1,8 +1,7 @@
 // Modified from Zed's GPUI by r1nzai: see CHANGES.md.
 use crate::{
-    App, BackdropStyle, BackgroundClip, BorderStyle, Bounds, Corners, Edges, Fill, Hsla,
-    LayerEffects, LayerStyle, Pixels, Style, Window, color::BackgroundTag, point, quad, size,
-    transparent_black,
+    App, BackdropStyle, BackgroundClip, Bounds, Corners, Edges, Fill, Hsla, LayerEffects,
+    LayerStyle, Pixels, Style, Window, color::BackgroundTag, point, quad, size, transparent_black,
 };
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
@@ -80,7 +79,11 @@ impl Style {
 
         #[cfg(debug_assertions)]
         if self.debug || cx.has_global::<DebugBelow>() {
-            window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
+            window.paint_quad(crate::outline(
+                bounds,
+                crate::red(),
+                crate::BorderStyle::default(),
+            ));
         }
 
         let rem_size = window.rem_size();
@@ -154,9 +157,11 @@ impl Style {
             && background_color.is_some_and(|color| !color.is_transparent());
 
         // As in CSS, inset shadows fall inside the border, on the padding box.
+        let scale_factor = window.scale_factor();
+        let drawn = (window.snap_border_widths(border_widths)).map(|w| Pixels(w.0 / scale_factor));
         let padding_box = Bounds::from_corners(
-            bounds.origin + point(border_widths.left, border_widths.top),
-            bounds.bottom_right() - point(border_widths.right, border_widths.bottom),
+            bounds.origin + point(drawn.left, drawn.top),
+            bounds.bottom_right() - point(drawn.right, drawn.bottom),
         );
         let inner_radius =
             |radius: Pixels, a: Pixels, b: Pixels| (radius - a.max(b)).max(Pixels::ZERO);

@@ -114,7 +114,7 @@ use self::a11y::A11y;
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
     ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero_f64,
-    round_stroke_to_device_pixel, round_to_device_pixel, snap_position,
+    round_stroke_to_device_pixel, round_to_device_pixel, snap_far, snap_position,
 };
 pub use prompts::*;
 pub use tab_stop::{RovingGroup, RovingStep};
@@ -1373,6 +1373,7 @@ pub struct Window {
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: NativeViewId,
+    backdrop_ground: Option<Hsla>,
     next_tooltip_id: TooltipId,
     tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
@@ -1392,6 +1393,7 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    page_zoom: f32,
     /// What's drawn, or heard, now is this much larger than the window: see [`Self::with_zoom`].
     zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
@@ -2443,7 +2445,10 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        let event = event.scaled(1.0 / window.page_zoom);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -2490,7 +2495,7 @@ impl Window {
                 // updated, in which case the event stays with GPUI.
                 handle
                     .update(&mut cx, |_, window, _| {
-                        window.hit_test_native_view(position)
+                        window.hit_test_native_view(position / window.page_zoom)
                     })
                     .ok()
                     .flatten()
@@ -2571,6 +2576,7 @@ impl Window {
             next_hitbox_id: HitboxId::FIRST,
             native_views: Vec::new(),
             next_native_view_id: NativeViewId::FIRST,
+            backdrop_ground: None,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
@@ -2588,6 +2594,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            page_zoom: 1.0,
             zoom: 1.0,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
@@ -3183,23 +3190,30 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
+        self.read_bounds(cx);
+        self.notify_bounds_observers(cx);
+    }
+
+    fn read_bounds(&mut self, cx: &mut App) {
         let drawn_for = (self.viewport_size, self.scale_factor, self.display_id);
-        let scale_factor = self.platform_window.scale_factor();
+        let scale_factor = self.platform_window.scale_factor() * self.page_zoom;
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        self.viewport_size = (self.platform_window.content_size()).map(|v| v / self.page_zoom);
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self.platform_window.mouse_position() / self.page_zoom;
 
         // Only moved, it looks the same.
         if drawn_for != (self.viewport_size, self.scale_factor, self.display_id) {
             self.refresh();
         }
+    }
 
+    fn notify_bounds_observers(&mut self, cx: &mut App) {
         self.bounds_observers
             .clone()
             .retain(|callback| callback(self, cx));
@@ -3287,6 +3301,8 @@ impl Window {
     ///   the actual position.
     /// - Web: the canvas, with a zero origin.
     ///
+    /// Not in the window's own units when it has a [page zoom](Self::set_page_zoom).
+    ///
     /// The size can exceed [`Self::viewport_size`] by the window's frame: a
     /// native titlebar on macOS and Windows, and the visible border on Windows.
     pub fn bounds(&self) -> Bounds<Pixels> {
@@ -3295,7 +3311,7 @@ impl Window {
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        self.platform_window.insets().scaled(1.0 / self.page_zoom)
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as a BGRA image.
@@ -3343,7 +3359,8 @@ impl Window {
     /// or window manager may still move the window. To restore geometry read
     /// from [`Self::bounds`], use [`Self::set_bounds`] instead.
     pub fn resize(&mut self, size: Size<Pixels>) {
-        self.platform_window.resize(size);
+        self.platform_window
+            .resize(size.map(|v| v * self.page_zoom));
     }
 
     /// Requests new bounds (origin and size) for the window.
@@ -3413,7 +3430,8 @@ impl Window {
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        let bounds = self.platform_window.visual_viewport_bounds();
+        bounds.map(|v| v / self.page_zoom)
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -3421,7 +3439,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -3476,7 +3494,8 @@ impl Window {
     /// Opens the native window menu at a position relative to the client area on Windows,
     /// Wayland and X11.
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(position * self.page_zoom)
     }
 
     /// Hands an active pointer press to the window system to move the window.
@@ -3489,7 +3508,8 @@ impl Window {
     /// Sets the width of invisible client-side decorations.
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window
+            .set_client_inset(inset * self.page_zoom);
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
@@ -3612,9 +3632,39 @@ impl Window {
     /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
     /// be rendered as two pixels on screen.
     ///
-    /// Inside [`Self::with_zoom`], what's drawn there is that much larger again.
+    /// [`Self::set_page_zoom`] multiplies it, and inside [`Self::with_zoom`], what's drawn there is
+    /// that much larger again.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor * self.zoom
+    }
+
+    /// How much larger than usual the whole window is shown: see [`Self::set_page_zoom`].
+    pub fn page_zoom(&self) -> f32 {
+        self.page_zoom
+    }
+
+    /// Shows everything in the window larger or smaller, as a browser's page zoom: text, borders,
+    /// images and spacing alike, laid out again in the room there is.
+    ///
+    /// In the window, everything stays in its own units: [`Self::viewport_size`],
+    /// [`Self::mouse_position`], what listeners hear and what [`Self::resize`] takes are divided by
+    /// `zoom`, and [`Self::scale_factor`] is multiplied by it. Where the window is on the screen
+    /// ([`Self::bounds`], [`Self::set_bounds`], [`Self::window_bounds`]) isn't changed by it.
+    ///
+    /// Called while the window is being drawn, it takes effect from the next frame.
+    pub fn set_page_zoom(&mut self, zoom: f32, cx: &mut App) {
+        debug_assert!(zoom.is_finite() && zoom > 0.0, "a zoom of {zoom}");
+        if self.page_zoom == zoom {
+            return;
+        }
+        if !self.invalidator.not_drawing() {
+            self.on_next_frame(move |window, cx| window.set_page_zoom(zoom, cx));
+            return;
+        }
+        self.page_zoom = zoom;
+        self.read_bounds(cx);
+        // The view that zooms the window may be one that observes its bounds.
+        self.defer(cx, |window, cx| window.notify_bounds_observers(cx));
     }
 
     /// How much larger what's being drawn, or the listener being called, is than the window.
@@ -3863,8 +3913,14 @@ impl Window {
         let scale_factor = self.scale_factor();
         let left = snap_position(bounds.left().0 * scale_factor);
         let top = snap_position(bounds.top().0 * scale_factor);
-        let right = snap_position(bounds.right().0 * scale_factor).max(left);
-        let bottom = snap_position(bounds.bottom().0 * scale_factor).max(top);
+        let right = snap_far(
+            bounds.left().0 * scale_factor,
+            bounds.right().0 * scale_factor,
+        );
+        let bottom = snap_far(
+            bounds.top().0 * scale_factor,
+            bounds.bottom().0 * scale_factor,
+        );
         Bounds::from_corners(
             point(ScaledPixels(left), ScaledPixels(top)),
             point(ScaledPixels(right), ScaledPixels(bottom)),
@@ -3907,8 +3963,18 @@ impl Window {
     }
 
     #[inline]
-    fn snap_border_widths(&self, edges: Edges<Pixels>) -> Edges<ScaledPixels> {
+    pub(crate) fn snap_border_widths(&self, edges: Edges<Pixels>) -> Edges<ScaledPixels> {
         edges.map(|e| self.snap_stroke(*e))
+    }
+
+    /// `bounds`, already snapped, moved in by `by` on each side, or out where it's negative: as
+    /// thick as a border that wide would be.
+    fn snap_inset(&self, bounds: Bounds<ScaledPixels>, by: Edges<Pixels>) -> Bounds<ScaledPixels> {
+        let by = by.map(|v| ScaledPixels(self.snap_stroke(v.abs()).0.copysign(v.0)));
+        Bounds::from_corners(
+            bounds.origin + point(by.left, by.top),
+            bounds.bottom_right() - point(by.right, by.bottom),
+        )
     }
 
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
@@ -4517,7 +4583,7 @@ impl Window {
         for tooltip_request in requests {
             let mut element = tooltip_request.tooltip.view.clone().into_any_element();
             let mouse_position = tooltip_request.tooltip.mouse_position * tooltip_request.zoom;
-            let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
+            let tooltip_size = element.layout_as_root(AvailableSpace::max_size(), self, cx);
 
             let mut tooltip_bounds =
                 Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
@@ -5507,6 +5573,16 @@ impl Window {
         self.rendered_frame.pop_effects();
     }
 
+    /// What every backdrop in this window is painted over, for a window that isn't opaque: a backdrop
+    /// blurs only what its own window painted, so where that is see-through the glass would be too,
+    /// with what's behind the window showing sharp. `None` (the default) paints nothing under them.
+    pub fn set_backdrop_ground(&mut self, ground: Option<Hsla>) {
+        if self.backdrop_ground != ground {
+            self.backdrop_ground = ground;
+            self.refresh();
+        }
+    }
+
     /// Blurs what has already been painted behind the given bounds, then saturates it, as CSS
     /// `backdrop-filter: blur() saturate()` does. Paint it before the element's background.
     ///
@@ -5522,6 +5598,9 @@ impl Window {
 
         if blur <= Pixels::ZERO {
             return;
+        }
+        if let Some(ground) = self.backdrop_ground {
+            self.paint_quad(fill(bounds, ground).corner_radii(corner_radii));
         }
         let scale_factor = self.scale_factor();
         self.rendered_frame.insert_primitive(Backdrop {
@@ -5550,14 +5629,27 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        let element_bounds = self.cover_bounds(bounds);
+        let element_bounds = self.snap_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         // The first is on top, as in CSS.
         for shadow in shadows.iter().rev() {
             if !shadow.inset {
                 continue;
             }
-            let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
+            let (offset, spread) = (shadow.offset, shadow.spread_radius);
+            let hole = if (bounds + offset).dilate(-spread).is_empty() {
+                Bounds::new(element_bounds.origin, Size::default())
+            } else {
+                self.snap_inset(
+                    element_bounds,
+                    Edges {
+                        top: spread + offset.y,
+                        right: spread - offset.x,
+                        bottom: spread - offset.y,
+                        left: spread + offset.x,
+                    },
+                )
+            };
             // Clamp at zero so a large spread can't produce negative radii, which would
             // break the SDF in the shader.
             let zero = Pixels::ZERO;
@@ -5574,7 +5666,7 @@ impl Window {
                 content_mask,
                 corner_radii: element_corner_radii,
                 color: shadow.color.opacity(opacity),
-                shape_bounds: self.cover_bounds(hole),
+                shape_bounds: hole,
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 element_bounds: element_bounds,
                 inset: true.into(),
@@ -6696,7 +6788,7 @@ impl Window {
             self.rendered_frame.records.push_input_handler(
                 PlatformInputHandler::new(cx, Box::new(input_handler))
                     .with_focus(focus_handle.id)
-                    .with_zoom(self.zoom),
+                    .with_zoom(self.zoom * self.page_zoom),
             );
         }
     }
@@ -12661,6 +12753,63 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_a_thin_inset_shadow_is_as_thick_as_a_border(cx: &mut TestAppContext) {
+        test_paint_at(cx, &[0.8, 0.9, 1., 1.25, 1.5, 2.], |window| {
+            let scale = window.scale_factor();
+            let line = window.snap_stroke(px(1.)).0;
+            for start in [30., 30.25, 31., 32.7] {
+                let bounds = Bounds::new(point(px(start), px(start)), size(px(20.), px(20.)));
+                let ring = crate::BoxShadow::new(px(0.), px(0.), crate::red())
+                    .spread_radius(px(1.))
+                    .inset();
+                let highlight = crate::BoxShadow::new(px(0.), px(1.), crate::red()).inset();
+                window.clear_painted_scene();
+                window.paint_inset_shadows(bounds, Default::default(), &[highlight, ring]);
+                let shadows = window.flatten_painted_scene().shadows.clone();
+                let [ring, highlight] = shadows.as_slice() else {
+                    panic!("two shadows")
+                };
+                let inside = |shadow: &crate::Shadow| {
+                    let (hole, element) = (shadow.shape_bounds, shadow.element_bounds);
+                    [
+                        (hole.top() - element.top()).0,
+                        (element.right() - hole.right()).0,
+                        (element.bottom() - hole.bottom()).0,
+                        (hole.left() - element.left()).0,
+                    ]
+                };
+                assert_eq!(inside(ring), [line; 4], "scale={scale}, start={start}");
+                assert_eq!(
+                    inside(highlight),
+                    [line, 0., -line, 0.],
+                    "scale={scale}, start={start}"
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_a_thin_line_shows_wherever_it_is(cx: &mut TestAppContext) {
+        test_paint_at(cx, &[0.8, 0.9, 1., 1.25, 1.5, 2.], |window| {
+            for step in 0..40 {
+                window.clear_painted_scene();
+                let at = point(px(30.), px(30. + step as f32 * 0.1));
+                window.paint_quad(crate::fill(
+                    Bounds::new(at, size(px(20.), px(1.))),
+                    crate::red(),
+                ));
+                let quads = &window.flatten_painted_scene().quads;
+                assert_eq!(quads.len(), 1);
+                assert!(
+                    quads[0].bounds.size.height.0 >= 1.,
+                    "scale={}, at={at:?}",
+                    window.scale_factor()
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
     fn test_clamped_quad_radii_fit_snapped_bounds(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             window.clear_painted_scene();
@@ -12738,8 +12887,16 @@ mod tests {
     }
 
     fn test_paint_at_scales(cx: &mut TestAppContext, paint: impl Fn(&mut Window) + 'static) {
+        test_paint_at(cx, &[1., 1.25, 1.5, 2., 3.], paint);
+    }
+
+    fn test_paint_at(
+        cx: &mut TestAppContext,
+        scales: &[f32],
+        paint: impl Fn(&mut Window) + 'static,
+    ) {
         let window = cx.add_window(move |_, _| PaintTestView(Rc::new(paint)));
-        for scale in [1., 1.25, 1.5, 2., 3.] {
+        for &scale in scales {
             cx.platform()
                 .expect_window(window.into())
                 .simulate_scale_factor_change(scale);
@@ -14527,6 +14684,44 @@ mod window_handle_root_tests {
                 .is_err()
         );
         assert!(handle.root(cx).is_err());
+    }
+
+    #[gpui::test]
+    fn a_backdrop_lies_on_its_windows_ground(cx: &mut TestAppContext) {
+        use crate::{IntoElement, Styled, VisualTestContext, div, px};
+
+        struct Glass;
+        impl Render for Glass {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(40.))
+                    .rounded(px(8.))
+                    .backdrop_blur(px(18.))
+                    .opacity(0.5)
+            }
+        }
+        let (_, mut cx) = cx.add_window_view(|_, _| Glass);
+        let under = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                assert_eq!(scene.backdrops.len(), 1);
+                let glass = &scene.backdrops[0];
+                // A rounded quad is painted in parts: its inside, then its corners.
+                let rounded = scene
+                    .quads
+                    .iter()
+                    .find(|quad| quad.corner_radii == glass.corner_radii)?;
+                assert_eq!(rounded.bounds, glass.bounds);
+                assert!(scene.quads.iter().all(|quad| quad.order <= glass.order));
+                Some(rounded.background)
+            })
+        };
+        assert_eq!(under(&mut cx), None);
+        cx.update(|window, _| window.set_backdrop_ground(Some(crate::blue())));
+        assert_eq!(under(&mut cx), Some(crate::blue().opacity(0.5).into()));
+        cx.update(|window, _| window.set_backdrop_ground(None));
+        assert_eq!(under(&mut cx), None);
     }
 
     #[gpui::test]

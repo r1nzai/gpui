@@ -5448,6 +5448,50 @@ mod tests {
         (test_app, any_window, captured_active_tooltip)
     }
 
+    /// The narrowest a sentence can be is its longest word, which is no width for a tooltip.
+    #[test]
+    fn a_tooltip_is_as_wide_as_its_text() {
+        struct Sentence;
+        impl Render for Sentence {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .debug_selector(|| "tooltip".into())
+                    .child("212 GB free of 930 GB")
+            }
+        }
+        struct Owner;
+        impl Render for Owner {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(
+                        div()
+                            .id("target")
+                            .size(px(50.))
+                            .tooltip(|_, cx| cx.new(|_| Sentence).into()),
+                    )
+                    .child(
+                        div().flex().child(
+                            div()
+                                .debug_selector(|| "one line".into())
+                                .child("212 GB free of 930 GB"),
+                        ),
+                    )
+            }
+        }
+
+        let mut app = TestAppContext::single();
+        let (_, mut cx) = app.add_window_view(|_, _| Owner);
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY * 2);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let tooltip = cx.debug_bounds("tooltip").expect("the tooltip shows");
+        let line = cx.debug_bounds("one line").unwrap();
+        assert!(line.size.width > px(0.));
+        assert_eq!(tooltip.size, line.size);
+    }
+
     #[test]
     fn tooltip_waiting_for_show_is_released_when_its_owner_disappears() {
         let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);

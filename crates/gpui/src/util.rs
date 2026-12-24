@@ -144,6 +144,19 @@ pub(crate) fn snap_position(value: f32) -> f32 {
     (value + 0.5).floor()
 }
 
+/// Where the far edge of a box from `near` to `far` lands on the grid. Both edges of a thin box can
+/// round to the same pixel; it then keeps one pixel, unless it's thinner than 1/16 of one, as in
+/// Blink's `SnapSizeToPixel`.
+#[inline]
+pub(crate) fn snap_far(near: f32, far: f32) -> f32 {
+    let (start, end) = (snap_position(near), snap_position(far));
+    if end <= start && far - near > 1.0 / 16.0 {
+        start + 1.0
+    } else {
+        end.max(start)
+    }
+}
+
 #[inline]
 pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
     round_half_toward_zero(logical * scale_factor)
