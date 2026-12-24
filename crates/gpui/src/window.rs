@@ -3190,6 +3190,11 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
+        self.read_bounds(cx);
+        self.notify_bounds_observers(cx);
+    }
+
+    fn read_bounds(&mut self, cx: &mut App) {
         let drawn_for = (self.viewport_size, self.scale_factor, self.display_id);
         let scale_factor = self.platform_window.scale_factor() * self.page_zoom;
         if self.scale_factor != scale_factor {
@@ -3206,7 +3211,9 @@ impl Window {
         if drawn_for != (self.viewport_size, self.scale_factor, self.display_id) {
             self.refresh();
         }
+    }
 
+    fn notify_bounds_observers(&mut self, cx: &mut App) {
         self.bounds_observers
             .clone()
             .retain(|callback| callback(self, cx));
@@ -3655,7 +3662,9 @@ impl Window {
             return;
         }
         self.page_zoom = zoom;
-        self.bounds_changed(cx);
+        self.read_bounds(cx);
+        // The view that zooms the window may be one that observes its bounds.
+        self.defer(cx, |window, cx| window.notify_bounds_observers(cx));
     }
 
     /// How much larger what's being drawn, or the listener being called, is than the window.

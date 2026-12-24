@@ -190,4 +190,35 @@ mod tests {
             assert_eq!(window.scale_factor(), scale);
         });
     }
+
+    #[crate::test]
+    fn a_view_that_observes_the_bounds_can_zoom_its_window(cx: &mut TestAppContext) {
+        struct Observer {
+            seen: Vec<crate::Size<crate::Pixels>>,
+            _bounds: crate::Subscription,
+        }
+        impl Render for Observer {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let (view, mut cx) = cx.add_window_view(|window, cx| Observer {
+            seen: Vec::new(),
+            _bounds: cx.observe_window_bounds(window, |this: &mut Observer, window, _| {
+                this.seen.push(window.viewport_size());
+            }),
+        });
+        let room = cx.update(|window, _| window.viewport_size());
+        view.update(&mut cx, |view, _| view.seen.clear());
+        cx.update(|window, cx| {
+            view.update(cx, |_, cx| {
+                window.set_page_zoom(0.8, cx);
+                assert_eq!(window.viewport_size(), room.map(|v| v / 0.8));
+            });
+        });
+        cx.run_until_parked();
+        view.update(&mut cx, |view, _| {
+            assert_eq!(view.seen, [room.map(|v| v / 0.8)]);
+        });
+    }
 }
