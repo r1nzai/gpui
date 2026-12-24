@@ -36,6 +36,7 @@ This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1
 - What the keyboard focuses is scrolled into view, as in a browser.
 - Buttons and fields inside a `WindowControlArea::Drag` get their own clicks.
 - Moving a window doesn't redraw it.
+- On Windows, an app's own child window shows under GPUI's drawing, not over it: where the window draws nothing, unless it's opaque (the `child_window` example).
 - State kept for hidden elements, `on_unhandled_key`, and `LocalTime`.
 
 ## Where it works

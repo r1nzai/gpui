@@ -193,6 +193,13 @@ proptest.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2.workspace = true
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 gpui_platform_web.workspace = true
 wasm-bindgen.workspace = true
@@ -212,6 +219,10 @@ path = "examples/native_view.rs"
 [[example]]
 name = "native_view_appkit_field"
 path = "examples/native_view_appkit_field.rs"
+
+[[example]]
+name = "child_window"
+path = "examples/child_window.rs"
 
 [[example]]
 name = "hello_world"
