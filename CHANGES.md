@@ -29,6 +29,7 @@ This is [Zed's GPUI](https://github.com/zed-industries/gpui) with changes by [r1
 ## Layout and input
 
 - `zoomed()` and `Window::with_zoom`: a subtree laid out in its own units and drawn at another size, with its pointer events and text input to match.
+- `Window::set_page_zoom`: everything in a window shown larger or smaller, as a browser's page zoom.
 - Touch on Windows, including dragging and swipes that share a direction with scrolling.
 - Roving focus groups for arrow keys.
 - What the keyboard focuses is scrolled into view, as in a browser.

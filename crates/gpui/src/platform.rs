@@ -1336,6 +1336,14 @@ impl WindowInsets {
             left: self.safe_area.left.max(self.ime.left),
         }
     }
+
+    pub(crate) fn scaled(&self, factor: f32) -> Self {
+        Self {
+            safe_area: self.safe_area.map(|v| *v * factor),
+            ime: self.ime.map(|v| *v * factor),
+            corner_radii: self.corner_radii.map(|v| *v * factor),
+        }
+    }
 }
 
 /// A change in the state of the focused text input.

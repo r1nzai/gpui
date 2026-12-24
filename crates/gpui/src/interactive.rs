@@ -1045,6 +1045,29 @@ pub enum PlatformInput {
 }
 
 impl PlatformInput {
+    /// See [`MouseEvent::scaled`].
+    pub(crate) fn scaled(self, factor: f32) -> Self {
+        match self {
+            Self::KeyDown(_) | Self::KeyUp(_) | Self::ModifiersChanged(_) => self,
+            Self::MouseDown(event) => Self::MouseDown(event.scaled(factor)),
+            Self::MouseUp(event) => Self::MouseUp(event.scaled(factor)),
+            Self::MousePressure(event) => Self::MousePressure(event.scaled(factor)),
+            Self::MouseMove(event) => Self::MouseMove(event.scaled(factor)),
+            Self::MouseExited(event) => Self::MouseExited(event.scaled(factor)),
+            Self::Scroll(event) => Self::Scroll(event.scaled(factor)),
+            Self::Pinch(event) => Self::Pinch(event.scaled(factor)),
+            Self::LongPress(event) => Self::LongPress(event.scaled(factor)),
+            Self::TouchDrag(event) => Self::TouchDrag(event.scaled(factor)),
+            Self::BackGesture(event) => Self::BackGesture(event.scaled(factor)),
+            Self::FileDrop(event) => Self::FileDrop(event.scaled(factor)),
+            Self::Touch(event) => Self::Touch(TouchEvent {
+                position: event.position * factor,
+                predicted_position: event.predicted_position.map(|at| at * factor),
+                ..event
+            }),
+        }
+    }
+
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
             PlatformInput::KeyDown { .. } => None,

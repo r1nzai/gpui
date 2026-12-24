@@ -1393,6 +1393,7 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    page_zoom: f32,
     /// What's drawn, or heard, now is this much larger than the window: see [`Self::with_zoom`].
     zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
@@ -2444,7 +2445,10 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        let event = event.scaled(1.0 / window.page_zoom);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -2491,7 +2495,7 @@ impl Window {
                 // updated, in which case the event stays with GPUI.
                 handle
                     .update(&mut cx, |_, window, _| {
-                        window.hit_test_native_view(position)
+                        window.hit_test_native_view(position / window.page_zoom)
                     })
                     .ok()
                     .flatten()
@@ -2590,6 +2594,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            page_zoom: 1.0,
             zoom: 1.0,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
@@ -3186,16 +3191,16 @@ impl Window {
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
         let drawn_for = (self.viewport_size, self.scale_factor, self.display_id);
-        let scale_factor = self.platform_window.scale_factor();
+        let scale_factor = self.platform_window.scale_factor() * self.page_zoom;
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        self.viewport_size = (self.platform_window.content_size()).map(|v| v / self.page_zoom);
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self.platform_window.mouse_position() / self.page_zoom;
 
         // Only moved, it looks the same.
         if drawn_for != (self.viewport_size, self.scale_factor, self.display_id) {
@@ -3289,6 +3294,8 @@ impl Window {
     ///   the actual position.
     /// - Web: the canvas, with a zero origin.
     ///
+    /// Not in the window's own units when it has a [page zoom](Self::set_page_zoom).
+    ///
     /// The size can exceed [`Self::viewport_size`] by the window's frame: a
     /// native titlebar on macOS and Windows, and the visible border on Windows.
     pub fn bounds(&self) -> Bounds<Pixels> {
@@ -3297,7 +3304,7 @@ impl Window {
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        self.platform_window.insets().scaled(1.0 / self.page_zoom)
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as a BGRA image.
@@ -3345,7 +3352,8 @@ impl Window {
     /// or window manager may still move the window. To restore geometry read
     /// from [`Self::bounds`], use [`Self::set_bounds`] instead.
     pub fn resize(&mut self, size: Size<Pixels>) {
-        self.platform_window.resize(size);
+        self.platform_window
+            .resize(size.map(|v| v * self.page_zoom));
     }
 
     /// Requests new bounds (origin and size) for the window.
@@ -3415,7 +3423,8 @@ impl Window {
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        let bounds = self.platform_window.visual_viewport_bounds();
+        bounds.map(|v| v / self.page_zoom)
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -3423,7 +3432,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -3478,7 +3487,8 @@ impl Window {
     /// Opens the native window menu at a position relative to the client area on Windows,
     /// Wayland and X11.
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(position * self.page_zoom)
     }
 
     /// Hands an active pointer press to the window system to move the window.
@@ -3491,7 +3501,8 @@ impl Window {
     /// Sets the width of invisible client-side decorations.
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window
+            .set_client_inset(inset * self.page_zoom);
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
@@ -3614,9 +3625,37 @@ impl Window {
     /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
     /// be rendered as two pixels on screen.
     ///
-    /// Inside [`Self::with_zoom`], what's drawn there is that much larger again.
+    /// [`Self::set_page_zoom`] multiplies it, and inside [`Self::with_zoom`], what's drawn there is
+    /// that much larger again.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor * self.zoom
+    }
+
+    /// How much larger than usual the whole window is shown: see [`Self::set_page_zoom`].
+    pub fn page_zoom(&self) -> f32 {
+        self.page_zoom
+    }
+
+    /// Shows everything in the window larger or smaller, as a browser's page zoom: text, borders,
+    /// images and spacing alike, laid out again in the room there is.
+    ///
+    /// In the window, everything stays in its own units: [`Self::viewport_size`],
+    /// [`Self::mouse_position`], what listeners hear and what [`Self::resize`] takes are divided by
+    /// `zoom`, and [`Self::scale_factor`] is multiplied by it. Where the window is on the screen
+    /// ([`Self::bounds`], [`Self::set_bounds`], [`Self::window_bounds`]) isn't changed by it.
+    ///
+    /// Called while the window is being drawn, it takes effect from the next frame.
+    pub fn set_page_zoom(&mut self, zoom: f32, cx: &mut App) {
+        debug_assert!(zoom.is_finite() && zoom > 0.0, "a zoom of {zoom}");
+        if self.page_zoom == zoom {
+            return;
+        }
+        if !self.invalidator.not_drawing() {
+            self.on_next_frame(move |window, cx| window.set_page_zoom(zoom, cx));
+            return;
+        }
+        self.page_zoom = zoom;
+        self.bounds_changed(cx);
     }
 
     /// How much larger what's being drawn, or the listener being called, is than the window.
@@ -6711,7 +6750,7 @@ impl Window {
             self.rendered_frame.records.push_input_handler(
                 PlatformInputHandler::new(cx, Box::new(input_handler))
                     .with_focus(focus_handle.id)
-                    .with_zoom(self.zoom),
+                    .with_zoom(self.zoom * self.page_zoom),
             );
         }
     }
