@@ -1737,7 +1737,9 @@ impl DirectXRenderPipelines {
 impl DirectComposition {
     fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        // Topmost: over the window's own child windows, not under them. An app's child window shows
+        // where nothing is drawn, in a window that isn't opaque, and is drawn over elsewhere.
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
