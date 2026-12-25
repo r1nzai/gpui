@@ -9,6 +9,7 @@ mod painted;
 mod prompts;
 mod replay;
 mod style;
+mod svg_raster;
 mod tab_stop;
 mod view_transition;
 
@@ -20,6 +21,7 @@ pub use painted::Painted;
 pub use prompts::*;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
+pub use svg_raster::SvgRaster;
 pub use tab_stop::{RovingGroup, RovingStep};
 use view_transition::ViewTransition;
 pub use view_transition::Water;
@@ -6142,7 +6144,6 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let element_opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
 
         // Drawn as it is, it's rasterized pixel for pixel, as Skia draws it: strokes of a pixel or
@@ -6178,6 +6179,27 @@ impl Window {
                 size
             }
         };
+        self.insert_svg_sprite(
+            bounds,
+            entry.tile,
+            intrinsic,
+            transformation,
+            animation,
+            color,
+        );
+        Ok(())
+    }
+
+    /// `tile` in `bounds`, which are snapped, at the proportions of the SVG's `intrinsic` size.
+    fn insert_svg_sprite(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        tile: AtlasTile,
+        intrinsic: Size<f32>,
+        transformation: TransformationMatrix,
+        animation: Option<SpriteAnimation>,
+        color: Hsla,
+    ) {
         let width = bounds.size.width;
         let height = ScaledPixels(
             (f64::from(width.0) * f64::from(intrinsic.height) / f64::from(intrinsic.width)) as f32,
@@ -6194,8 +6216,8 @@ impl Window {
             animation: SpriteAnimationId::NONE,
             bounds: final_bounds,
             content_mask,
-            color: color.opacity(element_opacity),
-            tile: entry.tile,
+            color: color.opacity(self.element_opacity()),
+            tile,
             transformation,
         };
         match animation {
@@ -6204,8 +6226,6 @@ impl Window {
                 .insert_animated_sprite(sprite, animation),
             None => self.rendered_frame.insert_primitive(sprite),
         }
-
-        Ok(())
     }
 
     /// Paint an image into the scene for the next frame at the current z-index.

@@ -363,8 +363,8 @@ pub use window::{
     FocusOutEvent, Focusable, Hitbox, HitboxBehavior, LayerEffects, LayerShadowStyle, LayerTilt,
     ManagedView, NativeView, PaintQuad, Painted, PendingInputStatus, PendingInputTimeoutStatus,
     Prompt, PromptHandle, PromptResponse, RenderablePromptHandle, RovingGroup, RovingStep,
-    TooltipId, Water, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer,
-    fill, outline, quad,
+    SvgRaster, TooltipId, Water, Window, WindowControlArea, WindowHandle, WindowId,
+    fallback_prompt_renderer, fill, outline, quad,
 };
 
 pub use window_context::WindowContext;
